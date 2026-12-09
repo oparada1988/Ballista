@@ -1,5 +1,11 @@
 <img width="987" height="347" alt="Ballista Banner" src="assets/ballista-banner.png" />
 
+<p align="center">
+  <a href="https://antigravity.google">
+    <img src="https://img.shields.io/badge/Built%20with-Google%20Antigravity-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Built with Google Antigravity" />
+  </a>
+</p>
+
 <h2 align="center"><strong>NOTICE: EARLY STAGES OF DEVELOPMENT</strong></h2>
 
 **Ballista** is a fast, modern, native Linux companion studio and hardware engine for **Elgato Stream Deck** devices, built in **Rust** with **GTK4** and **Libadwaita**. It delivers full multi-device control across all **17 official Elgato Stream Deck USB Product IDs** alongside native **Elgato Network Dock (CORA LAN)** discovery, interactive rotary dials, full-width panoramic **Touch Strip actions**, live **30 FPS frames, host-driven transitions & animated GIF/WebP/APNG** rendering, dynamic themes, a built-in **4-stage self-updater**, and the integrated **Ballista Market** plugin store.
@@ -238,3 +244,9 @@ ballista --background
 - [**TouchPulse**](https://github.com/oparada1988/TouchPulse) — Panoramic Stream Deck + Touch Strip modular dashboard (system monitors, media player + audio visualizer, weather, clocks) running via the Compatibility Bridge.
 - [**Community Discord Server**](https://discord.gg/KJZVZvxSDE) — Support, feature requests, plugin development, and beta testing.
 - [**License**](LICENSE) — Ballista is licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
+
+---
+
+### Acknowledgments
+
+- Built in collaboration with [**Google Antigravity**](https://antigravity.google) ([`@google-antigravity`](https://github.com/google-antigravity)) — AI-assisted engineering, architecture design, and testing partner.
