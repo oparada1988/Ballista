@@ -1278,7 +1278,7 @@ class BridgeRunner:
         self.emit("plugin_initialized", meta)
         return {"status": "ok", "plugin_id": plugin_id}
 
-    def handle_uninstall_plugin(self, plugin_id: str):
+    def handle_uninstall_plugin(self, plugin_id: str, delete_config: bool = False):
         # Destroy any actions belonging to this plugin
         to_remove = [
             slot for slot, act in self.actions.items()
@@ -1288,6 +1288,11 @@ class BridgeRunner:
             self.handle_destroy_action(slot)
 
         plugin = self.plugins.pop(plugin_id, None)
+        settings_dirs = set()
+        if plugin is not None:
+            sdir = getattr(plugin, "settings_dir", None)
+            if sdir:
+                settings_dirs.add(sdir)
         # Clean up any alias key pointing to the same plugin instance and all cached metadata/widgets
         if plugin is not None:
             for alias in [k for k, v in list(self.plugins.items()) if v is plugin]:
@@ -1312,6 +1317,16 @@ class BridgeRunner:
             except Exception:
                 pass
             PluginBase.plugins.pop(plugin_id, None)
+        if delete_config:
+            if plugin_id and "/" not in plugin_id and ".." not in plugin_id:
+                settings_dirs.add(os.path.join(gl.DATA_PATH, "settings", "plugins", plugin_id))
+            for sdir in settings_dirs:
+                try:
+                    if sdir and os.path.isdir(sdir):
+                        import shutil
+                        shutil.rmtree(sdir, ignore_errors=True)
+                except Exception as e:
+                    logger.warning(f"Failed to purge plugin settings dir '{sdir}': {e}")
         return {"status": "ok"}
 
     def handle_create_action(
@@ -1792,7 +1807,10 @@ class BridgeRunner:
             if cmd == "init_plugin":
                 res = self.handle_init_plugin(req.get("plugin_id", ""), req.get("plugin_path", ""))
             elif cmd == "uninstall_plugin":
-                res = self.handle_uninstall_plugin(req.get("plugin_id", ""))
+                res = self.handle_uninstall_plugin(
+                    req.get("plugin_id", ""),
+                    delete_config=bool(req.get("delete_config", False)),
+                )
             elif cmd == "create_action":
                 res = self.handle_create_action(
                     req.get("slot", ""),

@@ -227,6 +227,8 @@ pub struct BridgeCommand {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cols: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_config: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_height: Option<u32>,
@@ -957,7 +959,12 @@ impl PluginBridge {
         });
     }
 
+    #[allow(dead_code)]
     pub fn uninstall_plugin(&self, plugin_id: &str) {
+        self.uninstall_plugin_with_options(plugin_id, false);
+    }
+
+    pub fn uninstall_plugin_with_options(&self, plugin_id: &str, delete_config: bool) {
         if let Ok(mut owners) = self.slot_owners.lock() {
             owners.retain(|_, owner| owner != plugin_id);
         }
@@ -979,6 +986,7 @@ impl PluginBridge {
         self.send_command(BridgeCommand {
             cmd: "uninstall_plugin".into(),
             plugin_id: Some(plugin_id.into()),
+            delete_config: if delete_config { Some(true) } else { None },
             ..Default::default()
         });
     }

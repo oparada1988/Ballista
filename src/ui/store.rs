@@ -727,6 +727,106 @@ fn bundled_fallback_catalog(img_cache_dir: &Path) -> MarketplaceCatalog {
     }
 }
 
+fn build_uninstall_popover(on_uninstall_clicked: impl Fn() + 'static) -> gtk::Popover {
+    let popover = gtk::Popover::new();
+    let menu_box = Box::new(Orientation::Vertical, 2);
+    menu_box.set_margin_top(4);
+    menu_box.set_margin_bottom(4);
+    menu_box.set_margin_start(4);
+    menu_box.set_margin_end(4);
+
+    let uninst_btn = Button::new();
+    uninst_btn.add_css_class("flat");
+    uninst_btn.add_css_class("store-menu-destructive");
+    let row_box = Box::new(Orientation::Horizontal, 8);
+    let trash_ico = Image::from_icon_name("user-trash-symbolic");
+    trash_ico.set_pixel_size(14);
+    let trash_lbl = Label::new(Some("Uninstall"));
+    row_box.append(&trash_ico);
+    row_box.append(&trash_lbl);
+    uninst_btn.set_child(Some(&row_box));
+
+    let pop_close = popover.clone();
+    uninst_btn.connect_clicked(move |_| {
+        pop_close.popdown();
+        on_uninstall_clicked();
+    });
+
+    menu_box.append(&uninst_btn);
+    popover.set_child(Some(&menu_box));
+    popover
+}
+
+fn build_installed_menu_button(on_uninstall_clicked: impl Fn() + 'static) -> gtk::MenuButton {
+    let popover = build_uninstall_popover(on_uninstall_clicked);
+
+    let content = Box::new(Orientation::Horizontal, 7);
+    content.set_halign(gtk::Align::Center);
+    content.set_valign(gtk::Align::Center);
+
+    let lbl = Label::new(Some("✓ Installed"));
+    let sep = Box::new(Orientation::Vertical, 0);
+    sep.add_css_class("store-installed-sep");
+    sep.set_valign(gtk::Align::Center);
+    let arrow = Image::from_icon_name("pan-down-symbolic");
+    arrow.set_pixel_size(13);
+
+    content.append(&lbl);
+    content.append(&sep);
+    content.append(&arrow);
+
+    let menu_btn = gtk::MenuButton::builder()
+        .popover(&popover)
+        .tooltip_text("Installed — open menu to uninstall")
+        .build();
+    menu_btn.set_child(Some(&content));
+    menu_btn.add_css_class("store-installed-menu");
+    menu_btn.set_valign(gtk::Align::Center);
+    menu_btn
+}
+
+fn build_update_split_button(
+    label: &str,
+    on_uninstall_clicked: impl Fn() + 'static,
+) -> adw::SplitButton {
+    let popover = build_uninstall_popover(on_uninstall_clicked);
+    let split = adw::SplitButton::builder()
+        .label(label)
+        .popover(&popover)
+        .dropdown_tooltip("Plugin options")
+        .build();
+    split.add_css_class("store-update-split-btn");
+    split.set_valign(gtk::Align::Center);
+    split
+}
+
+fn prompt_uninstall_plugin_dialog(
+    parent_win: &Window,
+    plugin_name: &str,
+    on_confirmed: impl Fn(bool) + 'static,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Uninstall {plugin_name}?"))
+        .body("Do you want to keep your saved plugin configuration in case you reinstall later, or permanently delete all plugin configuration?")
+        .build();
+    dialog.add_responses(&[
+        ("cancel", "Cancel"),
+        ("keep", "Keep Configuration"),
+        ("delete", "Delete Configuration"),
+    ]);
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("keep"));
+    dialog.set_close_response("cancel");
+
+    dialog.choose(Some(parent_win), gio::Cancellable::NONE, move |resp| {
+        match resp.as_str() {
+            "keep" => on_confirmed(false),
+            "delete" => on_confirmed(true),
+            _ => {}
+        }
+    });
+}
+
 pub fn create_store_window(
     parent: &impl IsA<gtk::Window>,
     plugin_manager: Rc<RefCell<PluginManager>>,
@@ -1001,16 +1101,10 @@ pub fn create_store_window(
     detail_name_lbl.set_xalign(0.0);
     detail_name_lbl.set_wrap(true);
 
-    let detail_tagline_lbl = Label::new(None);
-    detail_tagline_lbl.add_css_class("store-detail-tagline");
-    detail_tagline_lbl.set_xalign(0.0);
-    detail_tagline_lbl.set_wrap(true);
-
     let detail_caps_row = Box::new(Orientation::Horizontal, 6);
-    detail_caps_row.set_margin_top(2);
+    detail_caps_row.set_margin_top(6);
 
     detail_title_stack.append(&detail_name_lbl);
-    detail_title_stack.append(&detail_tagline_lbl);
     detail_title_stack.append(&detail_caps_row);
     detail_top_row.append(&detail_title_stack);
 
@@ -1025,23 +1119,40 @@ pub fn create_store_window(
     let detail_action_btn = Button::with_label("Install");
     detail_action_btn.add_css_class("btn-install");
 
-    let detail_installed_pill = Label::new(Some("✓ Installed"));
-    detail_installed_pill.add_css_class("store-installed-pill");
-    detail_installed_pill.set_visible(false);
+    let detail_uninstall_trigger_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+        Rc::new(RefCell::new(None));
+
+    let detail_update_split = {
+        let trig = detail_uninstall_trigger_cell.clone();
+        let split = build_update_split_button("Update", move || {
+            if let Some(ref f) = *trig.borrow() {
+                f();
+            }
+        });
+        split.set_visible(false);
+        split
+    };
+
+    let detail_installed_menu = {
+        let trig = detail_uninstall_trigger_cell.clone();
+        let menu = build_installed_menu_button(move || {
+            if let Some(ref f) = *trig.borrow() {
+                f();
+            }
+        });
+        menu.set_visible(false);
+        menu
+    };
 
     let detail_settings_btn = Button::from_icon_name("preferences-system-symbolic");
     detail_settings_btn.add_css_class("btn-gear-detail");
     detail_settings_btn.set_tooltip_text(Some("Plugin Settings"));
     detail_settings_btn.set_visible(false);
 
-    let detail_uninstall_btn = Button::with_label("Uninstall");
-    detail_uninstall_btn.add_css_class("btn-uninstall-soft");
-    detail_uninstall_btn.set_visible(false);
-
     detail_cta_row.append(&detail_action_btn);
-    detail_cta_row.append(&detail_installed_pill);
+    detail_cta_row.append(&detail_update_split);
+    detail_cta_row.append(&detail_installed_menu);
     detail_cta_row.append(&detail_settings_btn);
-    detail_cta_row.append(&detail_uninstall_btn);
 
     let detail_pbar = gtk::ProgressBar::new();
     detail_pbar.add_css_class("store-pbar");
@@ -1216,8 +1327,9 @@ pub fn create_store_window(
     // Run initial header check on open
     refresh_header_status();
 
-    // Shared hook so installing/updating/uninstalling from ANY page syncs the Main Popular catalog cards
+    // Shared hooks so installing/updating/uninstalling from ANY page syncs all store views
     let refresh_main_catalog_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let refresh_detail_cta_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
     let render_installed_list_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let render_installed_list = {
@@ -1226,9 +1338,11 @@ pub fn create_store_window(
         let on_cb_inner = on_inst_refresh_cb.clone();
         let refresh_hdr = refresh_header_status.clone();
         let refresh_main_cat = refresh_main_catalog_cell.clone();
+        let refresh_det_cta = refresh_detail_cta_cell.clone();
         let catalog_copy = plugins_catalog.clone();
         let self_cell = render_installed_list_cell.clone();
         let on_settings_inner = on_open_plugin_settings.clone();
+        let win_inst = window.clone();
 
         Rc::new(move || {
             while let Some(child) = list_box_inner.first_child() {
@@ -1302,69 +1416,135 @@ pub fn create_store_window(
                     btn_box.set_valign(gtk::Align::Center);
                     btn_box.set_halign(gtk::Align::End);
 
-                    // Check if catalog offers an update (downloads fresh remote archive from download_url)
-                    if let Some(cat_item) = cat_match {
-                        if is_newer_version(&cat_item.version, &p_obj.version) {
-                            let update_btn = Button::with_label(&format!("Update to {}", format_version_tag(&cat_item.version)));
-                            update_btn.add_css_class("store-updates-amber-btn");
-                            update_btn.set_valign(gtk::Align::Center);
-                            update_btn.set_halign(gtk::Align::End);
+                    let make_uninstall_handler = {
+                        let pid_clone = p_id.clone();
+                        let pname_clone = p_obj.name.clone();
+                        let pm_uninst = pm_inner.clone();
+                        let on_uninst_cb = on_cb_inner.clone();
+                        let refresh_hdr_uninst = refresh_hdr.clone();
+                        let refresh_cat_uninst = refresh_main_cat.clone();
+                        let refresh_cta_uninst = refresh_det_cta.clone();
+                        let self_uninst = self_cell.clone();
+                        let win_dlg = win_inst.clone();
 
-                            let btn_up_clone = update_btn.clone();
-                            let pm_up = pm_inner.clone();
-                            let on_up_cb = on_cb_inner.clone();
-                            let refresh_hdr_click = refresh_hdr.clone();
-                            let refresh_cat_click = refresh_main_cat.clone();
-                            let self_cell_clone = self_cell.clone();
-                            let d_url_up = cat_item.download_url.clone().unwrap_or_default();
-                            let pid_up = p_id.clone();
+                        move || {
+                            let pid_do = pid_clone.clone();
+                            let pm_do = pm_uninst.clone();
+                            let on_cb = on_uninst_cb.clone();
+                            let ref_hdr = refresh_hdr_uninst.clone();
+                            let ref_cat = refresh_cat_uninst.clone();
+                            let ref_cta = refresh_cta_uninst.clone();
+                            let self_ref = self_uninst.clone();
 
-                            update_btn.connect_clicked(move |_| {
-                                btn_up_clone.set_label("Updating...");
-                                btn_up_clone.set_sensitive(false);
-
-                                let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
-                                let d_url = d_url_up.clone();
-                                let pid_dl = pid_up.clone();
-                                let p_dir = pm_up.borrow().plugins_dir.clone();
-
-                                std::thread::spawn(move || {
-                                    let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
-                                    let _ = tx.send_blocking(res);
-                                });
-
-                                let btn_done = btn_up_clone.clone();
-                                let pm_done = pm_up.clone();
-                                let on_done = on_up_cb.clone();
-                                let ref_hdr = refresh_hdr_click.clone();
-                                let ref_cat = refresh_cat_click.clone();
-                                let self_done = self_cell_clone.clone();
-
-                                glib::spawn_future_local(async move {
-                                    if let Ok(res) = rx.recv().await {
-                                        match res {
-                                            Ok(()) => {
-                                                pm_done.borrow_mut().rescan_plugins();
-                                                on_done();
-                                                ref_hdr();
-                                                if let Some(ref rc) = *ref_cat.borrow() {
-                                                    rc();
-                                                }
-                                                if let Some(ref r) = *self_done.borrow() {
-                                                    r();
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::error!("Failed to update plugin: {e}");
-                                                btn_done.set_label("Retry Update");
-                                                btn_done.set_sensitive(true);
-                                            }
+                            prompt_uninstall_plugin_dialog(
+                                &win_dlg,
+                                &pname_clone,
+                                move |delete_config| {
+                                    {
+                                        let mut pm_mut = pm_do.borrow_mut();
+                                        if let Err(e) = pm_mut
+                                            .uninstall_plugin_with_options(&pid_do, delete_config)
+                                        {
+                                            tracing::error!(
+                                                "Failed to uninstall plugin '{}': {e}",
+                                                pid_do
+                                            );
                                         }
                                     }
-                                });
-                            });
-                            btn_box.append(&update_btn);
+
+                                    // Defer widget removal until after GTK finishes handling the dialog response
+                                    let on_cb2 = on_cb.clone();
+                                    let ref_hdr2 = ref_hdr.clone();
+                                    let ref_cat2 = ref_cat.clone();
+                                    let ref_cta2 = ref_cta.clone();
+                                    let self_ref2 = self_ref.clone();
+                                    glib::idle_add_local_once(move || {
+                                        on_cb2();
+                                        ref_hdr2();
+                                        if let Some(ref rc) = *ref_cat2.borrow() {
+                                            rc();
+                                        }
+                                        if let Some(ref cta) = *ref_cta2.borrow() {
+                                            cta();
+                                        }
+                                        if let Some(ref r) = *self_ref2.borrow() {
+                                            r();
+                                        }
+                                    });
+                                },
+                            );
                         }
+                    };
+
+                    // Unified CTA: Amber "Update vX.Y.Z | ▾" when update available,
+                    // otherwise green "✓ Installed | ▾" — both expose Uninstall in the dropdown.
+                    let pending_update = cat_match.filter(|c| is_newer_version(&c.version, &p_obj.version));
+                    if let Some(cat_item) = pending_update {
+                        let update_lbl = format!("Update {}", format_version_tag(&cat_item.version));
+                        let update_split = build_update_split_button(&update_lbl, make_uninstall_handler);
+
+                        let split_up_clone = update_split.clone();
+                        let pm_up = pm_inner.clone();
+                        let on_up_cb = on_cb_inner.clone();
+                        let refresh_hdr_click = refresh_hdr.clone();
+                        let refresh_cat_click = refresh_main_cat.clone();
+                        let refresh_cta_click = refresh_det_cta.clone();
+                        let self_cell_clone = self_cell.clone();
+                        let d_url_up = cat_item.download_url.clone().unwrap_or_default();
+                        let pid_up = p_id.clone();
+
+                        update_split.connect_clicked(move |_| {
+                            split_up_clone.set_label("Updating...");
+                            split_up_clone.set_sensitive(false);
+
+                            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+                            let d_url = d_url_up.clone();
+                            let pid_dl = pid_up.clone();
+                            let p_dir = pm_up.borrow().plugins_dir.clone();
+
+                            std::thread::spawn(move || {
+                                let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
+                                let _ = tx.send_blocking(res);
+                            });
+
+                            let split_done = split_up_clone.clone();
+                            let pm_done = pm_up.clone();
+                            let on_done = on_up_cb.clone();
+                            let ref_hdr = refresh_hdr_click.clone();
+                            let ref_cat = refresh_cat_click.clone();
+                            let ref_cta = refresh_cta_click.clone();
+                            let self_done = self_cell_clone.clone();
+
+                            glib::spawn_future_local(async move {
+                                if let Ok(res) = rx.recv().await {
+                                    match res {
+                                        Ok(()) => {
+                                            pm_done.borrow_mut().rescan_plugins();
+                                            on_done();
+                                            ref_hdr();
+                                            if let Some(ref rc) = *ref_cat.borrow() {
+                                                rc();
+                                            }
+                                            if let Some(ref cta) = *ref_cta.borrow() {
+                                                cta();
+                                            }
+                                            if let Some(ref r) = *self_done.borrow() {
+                                                r();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::error!("Failed to update plugin: {e}");
+                                            split_done.set_label("Retry Update");
+                                            split_done.set_sensitive(true);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        btn_box.append(&update_split);
+                    } else {
+                        let installed_menu = build_installed_menu_button(make_uninstall_handler);
+                        btn_box.append(&installed_menu);
                     }
 
                     let has_settings = pm
@@ -1375,7 +1555,7 @@ pub fn create_store_window(
                         .unwrap_or(true);
                     if has_settings {
                         let settings_btn = Button::from_icon_name("preferences-system-symbolic");
-                        settings_btn.add_css_class("flat");
+                        settings_btn.add_css_class("btn-gear-detail");
                         settings_btn.set_tooltip_text(Some(&format!("{} Settings", p_obj.name)));
                         settings_btn.set_valign(gtk::Align::Center);
                         let pid_set = p_id.clone();
@@ -1387,43 +1567,6 @@ pub fn create_store_window(
                         btn_box.append(&settings_btn);
                     }
 
-                    let uninst_btn = Button::with_label("Uninstall");
-                    uninst_btn.add_css_class("btn-uninstall");
-                    uninst_btn.set_valign(gtk::Align::Center);
-                    uninst_btn.set_halign(gtk::Align::End);
-
-                    let pid_clone = p_id.clone();
-                    let pm_uninst = pm_inner.clone();
-                    let on_uninst_cb = on_cb_inner.clone();
-                    let refresh_hdr_uninst = refresh_hdr.clone();
-                    let refresh_cat_uninst = refresh_main_cat.clone();
-                    let self_uninst = self_cell.clone();
-
-                    uninst_btn.connect_clicked(move |btn| {
-                        btn.set_sensitive(false);
-                        let mut pm_mut = pm_uninst.borrow_mut();
-                        let _ = pm_mut.uninstall_plugin(&pid_clone);
-                        drop(pm_mut);
-
-                        // Defer widget removal until after GTK finishes handling this click event
-                        // (prevents Gtk-CRITICAL: gtk_list_box_row_grab_focus on destroyed row)
-                        let on_cb = on_uninst_cb.clone();
-                        let ref_hdr = refresh_hdr_uninst.clone();
-                        let ref_cat = refresh_cat_uninst.clone();
-                        let self_ref = self_uninst.clone();
-                        glib::idle_add_local_once(move || {
-                            on_cb();
-                            ref_hdr();
-                            if let Some(ref rc) = *ref_cat.borrow() {
-                                rc();
-                            }
-                            if let Some(ref r) = *self_ref.borrow() {
-                                r();
-                            }
-                        });
-                    });
-
-                    btn_box.append(&uninst_btn);
                     row.add_suffix(&btn_box);
                     card.append(&row);
 
@@ -1456,7 +1599,6 @@ pub fn create_store_window(
     let current_detail_plugin: Rc<RefCell<Option<PluginInfo>>> = Rc::new(RefCell::new(None));
     let detail_actions_expanded: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let detail_shots_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
-    let refresh_detail_cta_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let render_detail_actions_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
     // Source & Issues link click handler
@@ -1483,14 +1625,14 @@ pub fn create_store_window(
         });
     }
 
-    // CTA state updater (Install / Update vX.Y.Z / Installed + Settings + Uninstall + Version arrow)
+    // CTA state updater (Install / Update vX.Y.Z | ▾ / ✓ Installed | ▾ + Settings + Version arrow)
     let refresh_detail_cta: Rc<dyn Fn()> = {
         let cur_plugin = current_detail_plugin.clone();
         let pm_cta = pm_detail.clone();
         let action_btn = detail_action_btn.clone();
-        let installed_pill = detail_installed_pill.clone();
+        let update_split = detail_update_split.clone();
+        let installed_menu = detail_installed_menu.clone();
         let settings_btn = detail_settings_btn.clone();
-        let uninstall_btn = detail_uninstall_btn.clone();
         let pbar = detail_pbar.clone();
         let ver_lbl = detail_version_lbl.clone();
         let ver_arrow = detail_version_arrow.clone();
@@ -1534,28 +1676,26 @@ pub fn create_store_window(
             pbar.set_visible(false);
 
             if is_installed && has_update {
-                action_btn.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
-                action_btn.add_css_class("store-updates-amber-btn");
-                action_btn.set_sensitive(true);
-                action_btn.set_visible(true);
-                installed_pill.set_visible(false);
+                action_btn.set_visible(false);
+                update_split.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
+                update_split.set_sensitive(true);
+                update_split.set_visible(true);
+                installed_menu.set_visible(false);
                 settings_btn.set_visible(has_settings);
-                uninstall_btn.set_visible(true);
-                uninstall_btn.set_sensitive(true);
             } else if is_installed {
                 action_btn.set_visible(false);
-                installed_pill.set_visible(true);
+                update_split.set_visible(false);
+                installed_menu.set_sensitive(true);
+                installed_menu.set_visible(true);
                 settings_btn.set_visible(has_settings);
-                uninstall_btn.set_visible(true);
-                uninstall_btn.set_sensitive(true);
             } else {
                 action_btn.set_label("Install");
                 action_btn.add_css_class("btn-install");
                 action_btn.set_sensitive(true);
                 action_btn.set_visible(true);
-                installed_pill.set_visible(false);
+                update_split.set_visible(false);
+                installed_menu.set_visible(false);
                 settings_btn.set_visible(false);
-                uninstall_btn.set_visible(false);
             }
         })
     };
@@ -1756,10 +1896,11 @@ pub fn create_store_window(
         });
     }
 
-    // Install / Update button click handler on Detail Page
-    {
+    // Shared Install / Update runner for Detail Page (`Install` button & `Update vX.Y.Z | ▾` split button)
+    let trigger_detail_install_or_update: Rc<dyn Fn()> = {
         let cur_plugin_click = current_detail_plugin.clone();
         let btn_clone = detail_action_btn.clone();
+        let split_clone = detail_update_split.clone();
         let pbar_clone = detail_pbar.clone();
         let pm_action = pm_detail.clone();
         let on_inst_action = on_installed_detail.clone();
@@ -1767,17 +1908,23 @@ pub fn create_store_window(
         let ref_cat_action = refresh_main_catalog_cell.clone();
         let ref_cta_action = refresh_detail_cta_cell.clone();
         let ref_act_action = render_detail_actions_cell.clone();
+        let ref_inst_list_action = render_installed_list_cell.clone();
 
-        detail_action_btn.connect_clicked(move |_| {
+        Rc::new(move || {
             let Some(plugin) = cur_plugin_click.borrow().clone() else {
                 return;
             };
             let is_update = pm_action.borrow().plugins.contains_key(&plugin.id);
-            btn_clone.set_label(if is_update { "Updating..." } else { "Downloading..." });
-            btn_clone.remove_css_class("btn-install");
-            btn_clone.remove_css_class("store-updates-amber-btn");
-            btn_clone.add_css_class("btn-downloading");
-            btn_clone.set_sensitive(false);
+            if is_update {
+                split_clone.set_label("Updating...");
+                split_clone.set_sensitive(false);
+            } else {
+                btn_clone.set_label("Downloading...");
+                btn_clone.remove_css_class("btn-install");
+                btn_clone.remove_css_class("store-updates-amber-btn");
+                btn_clone.add_css_class("btn-downloading");
+                btn_clone.set_sensitive(false);
+            }
             pbar_clone.set_visible(true);
             pbar_clone.pulse();
 
@@ -1804,6 +1951,7 @@ pub fn create_store_window(
             let ref_cat_done = ref_cat_action.clone();
             let ref_cta_done = ref_cta_action.clone();
             let ref_act_done = ref_act_action.clone();
+            let ref_inst_done = ref_inst_list_action.clone();
             let pm_done = pm_action.clone();
             let pulse_done = pulse_cell.clone();
 
@@ -1827,6 +1975,9 @@ pub fn create_store_window(
                             if let Some(ref act) = *ref_act_done.borrow() {
                                 act();
                             }
+                            if let Some(ref inst) = *ref_inst_done.borrow() {
+                                inst();
+                            }
                         }
                         Err(e) => {
                             tracing::error!("Failed to install/update plugin: {e}");
@@ -1837,10 +1988,23 @@ pub fn create_store_window(
                     }
                 }
             });
+        })
+    };
+
+    {
+        let run_install = trigger_detail_install_or_update.clone();
+        detail_action_btn.connect_clicked(move |_| {
+            run_install();
+        });
+    }
+    {
+        let run_update = trigger_detail_install_or_update.clone();
+        detail_update_split.connect_clicked(move |_| {
+            run_update();
         });
     }
 
-    // Uninstall button click handler on Detail Page
+    // Uninstall dropdown handler on Detail Page (prompts user to keep or delete plugin configuration)
     {
         let cur_plugin_uninst = current_detail_plugin.clone();
         let pm_uninst = pm_detail.clone();
@@ -1849,33 +2013,54 @@ pub fn create_store_window(
         let ref_cat_uninst = refresh_main_catalog_cell.clone();
         let ref_cta_uninst = refresh_detail_cta_cell.clone();
         let ref_act_uninst = render_detail_actions_cell.clone();
+        let ref_list_uninst = render_installed_list_cell.clone();
+        let win_uninst = window.clone();
 
-        detail_uninstall_btn.connect_clicked(move |btn| {
+        *detail_uninstall_trigger_cell.borrow_mut() = Some(Rc::new(move || {
             let Some(plugin) = cur_plugin_uninst.borrow().clone() else {
                 return;
             };
-            btn.set_sensitive(false);
-            let _ = pm_uninst.borrow_mut().uninstall_plugin(&plugin.id);
-
+            let pm_do = pm_uninst.clone();
             let on_cb = on_inst_uninst.clone();
             let ref_hdr = ref_hdr_uninst.clone();
             let ref_cat = ref_cat_uninst.clone();
             let ref_cta = ref_cta_uninst.clone();
             let ref_act = ref_act_uninst.clone();
-            glib::idle_add_local_once(move || {
-                on_cb();
-                ref_hdr();
-                if let Some(ref rc) = *ref_cat.borrow() {
-                    rc();
+            let ref_list = ref_list_uninst.clone();
+            let pid = plugin.id.clone();
+
+            prompt_uninstall_plugin_dialog(&win_uninst, &plugin.name, move |delete_config| {
+                if let Err(e) = pm_do
+                    .borrow_mut()
+                    .uninstall_plugin_with_options(&pid, delete_config)
+                {
+                    tracing::error!("Failed to uninstall plugin '{}': {e}", pid);
                 }
-                if let Some(ref cta) = *ref_cta.borrow() {
-                    cta();
-                }
-                if let Some(ref act) = *ref_act.borrow() {
-                    act();
-                }
+
+                let on_cb2 = on_cb.clone();
+                let ref_hdr2 = ref_hdr.clone();
+                let ref_cat2 = ref_cat.clone();
+                let ref_cta2 = ref_cta.clone();
+                let ref_act2 = ref_act.clone();
+                let ref_list2 = ref_list.clone();
+                glib::idle_add_local_once(move || {
+                    on_cb2();
+                    ref_hdr2();
+                    if let Some(ref rc) = *ref_cat2.borrow() {
+                        rc();
+                    }
+                    if let Some(ref cta) = *ref_cta2.borrow() {
+                        cta();
+                    }
+                    if let Some(ref act) = *ref_act2.borrow() {
+                        act();
+                    }
+                    if let Some(ref list) = *ref_list2.borrow() {
+                        list();
+                    }
+                });
             });
-        });
+        }));
     }
 
     let open_plugin_detail = Rc::new({
@@ -1884,7 +2069,6 @@ pub fn create_store_window(
         let install_local_inner = install_local_btn_ref.clone();
         let win_title_inner = window_title_ref.clone();
         let name_lbl = detail_name_lbl.clone();
-        let tagline_lbl = detail_tagline_lbl.clone();
         let caps_row = detail_caps_row.clone();
         let desc_lbl = desc_lbl.clone();
         let tags_row = detail_tags_row.clone();
@@ -1918,13 +2102,12 @@ pub fn create_store_window(
             win_title_inner.set_title(Some(&plugin.name));
             name_lbl.set_text(&plugin.name);
 
-            if !plugin.short_description.is_empty() {
-                tagline_lbl.set_text(&plugin.short_description);
-                tagline_lbl.set_visible(true);
+            let body_desc = if !plugin.description.trim().is_empty() {
+                plugin.description.as_str()
             } else {
-                tagline_lbl.set_visible(false);
-            }
-            desc_lbl.set_text(&plugin.description);
+                plugin.short_description.as_str()
+            };
+            desc_lbl.set_text(body_desc);
 
             // Runtime Badge (Ballista Native vs StreamController)
             runtime_badge.remove_css_class("store-runtime-ballista");

@@ -1013,12 +1013,82 @@ impl PluginManager {
         }
     }
 
-    pub fn uninstall_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
-        self.bridge.uninstall_plugin(plugin_id);
-        let dest = self.plugins_dir.join(plugin_id);
-        if dest.exists() {
-            fs::remove_dir_all(&dest).map_err(|e| format!("Failed to remove plugin directory: {e}"))?;
+    fn is_safe_plugin_dir_key(key: &str) -> bool {
+        !key.is_empty()
+            && key != "."
+            && key != ".."
+            && !key.contains('/')
+            && !key.contains('\\')
+    }
+
+    /// Removes all saved configuration, data, and runtime cache directories for a plugin
+    /// across both Native Ballista (`plugin_data/<id>`) and StreamController bridge
+    /// (`settings/plugins/<id>`) storage roots, plus cache (`<cache_root>/plugins/<id>`).
+    pub(crate) fn purge_plugin_config_dirs(
+        data_root: &Path,
+        cache_root: &Path,
+        dir_keys: &[String],
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut removed = Vec::new();
+        for key in dir_keys {
+            if !Self::is_safe_plugin_dir_key(key) {
+                continue;
+            }
+            let candidates = [
+                data_root.join("plugin_data").join(key),
+                data_root.join("settings").join("plugins").join(key),
+                cache_root.join("plugins").join(key),
+            ];
+            for dir in candidates {
+                if dir.exists() {
+                    fs::remove_dir_all(&dir).map_err(|e| {
+                        format!(
+                            "Failed to delete plugin configuration directory '{}': {e}",
+                            dir.display()
+                        )
+                    })?;
+                    tracing::info!("Deleted plugin configuration directory '{}'", dir.display());
+                    removed.push(dir);
+                }
+            }
         }
+        Ok(removed)
+    }
+
+    #[allow(dead_code)]
+    pub fn uninstall_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.uninstall_plugin_with_options(plugin_id, false)
+    }
+
+    pub fn uninstall_plugin_with_options(
+        &mut self,
+        plugin_id: &str,
+        delete_config: bool,
+    ) -> Result<(), String> {
+        let discovered_path = self.plugins.get(plugin_id).map(|p| p.path.clone());
+        let folder_name = discovered_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+
+        self.bridge
+            .uninstall_plugin_with_options(plugin_id, delete_config);
+
+        if Self::is_safe_plugin_dir_key(plugin_id) {
+            let dest = self.plugins_dir.join(plugin_id);
+            if dest.exists() {
+                fs::remove_dir_all(&dest)
+                    .map_err(|e| format!("Failed to remove plugin directory: {e}"))?;
+            }
+        }
+        if let Some(ref p_path) = discovered_path {
+            if p_path.exists() && p_path.starts_with(&self.plugins_dir) {
+                fs::remove_dir_all(p_path)
+                    .map_err(|e| format!("Failed to remove plugin directory: {e}"))?;
+            }
+        }
+
         self.plugins.remove(plugin_id);
         if let Ok(mut lock) = self.live_plugin_settings_rows.lock() {
             lock.remove(plugin_id);
@@ -1029,6 +1099,23 @@ impl PluginManager {
         if let Ok(mut lock) = self.plugin_init_errors.lock() {
             lock.remove(plugin_id);
         }
+
+        if delete_config {
+            let mut dir_keys = vec![plugin_id.to_string()];
+            if let Some(fname) = folder_name {
+                if !dir_keys.iter().any(|k| k == &fname) {
+                    dir_keys.push(fname);
+                }
+            }
+            let data_root = self
+                .plugins_dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| glib::user_data_dir().join("ballista"));
+            let cache_root = glib::user_cache_dir().join("ballista");
+            Self::purge_plugin_config_dirs(&data_root, &cache_root, &dir_keys)?;
+        }
+
         Ok(())
     }
 
@@ -1573,4 +1660,122 @@ pub fn parse_action_config_rows(action_py_path: &Path) -> Vec<ActionConfigRow> {
     }
 
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ballista_pm_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    #[test]
+    fn purge_plugin_config_dirs_destroys_native_bridge_and_cache_and_rejects_traversal() {
+        let root = make_temp_root("purge");
+        let data_root = root.join("data");
+        let cache_root = root.join("cache");
+
+        // Native plugin data dir, StreamController bridge settings dir (including alias folder), and cache dir
+        let native_cfg = data_root.join("plugin_data").join("com_example_Plug");
+        let sc_cfg = data_root.join("settings").join("plugins").join("com_example_Plug");
+        let alias_cfg = data_root.join("settings").join("plugins").join("ExampleFolder");
+        let cache_dir = cache_root.join("plugins").join("com_example_Plug");
+        let unrelated_cfg = data_root.join("plugin_data").join("com_other_Safe");
+
+        for dir in [&native_cfg, &sc_cfg, &alias_cfg, &cache_dir, &unrelated_cfg] {
+            fs::create_dir_all(dir).expect("create test dir");
+            fs::write(dir.join("config.json"), b"{\"secret\":\"123\"}").expect("write cfg");
+        }
+
+        // Unsafe keys must be ignored and never escape the plugin subdirectories
+        let sentinel = root.join("sentinel.txt");
+        fs::write(&sentinel, b"keep").expect("write sentinel");
+
+        let removed = PluginManager::purge_plugin_config_dirs(
+            &data_root,
+            &cache_root,
+            &[
+                "com_example_Plug".to_string(),
+                "ExampleFolder".to_string(),
+                "..".to_string(),
+                "../data".to_string(),
+                "".to_string(),
+            ],
+        )
+        .expect("purge succeeds");
+
+        assert_eq!(removed.len(), 4);
+        assert!(!native_cfg.exists());
+        assert!(!sc_cfg.exists());
+        assert!(!alias_cfg.exists());
+        assert!(!cache_dir.exists());
+        assert!(unrelated_cfg.exists(), "unrelated plugin config must stay intact");
+        assert!(sentinel.exists(), "path traversal keys must be rejected");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_plugin_with_options_respects_keep_vs_delete_config() {
+        let root = make_temp_root("uninstall_opts");
+        let data_root = root.join("ballista");
+        let plugins_dir = data_root.join("plugins");
+        fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+
+        let make_pm = |dir: PathBuf| PluginManager {
+            plugins_dir: dir,
+            plugins: HashMap::new(),
+            installed_apps: Vec::new(),
+            bridge: super::super::plugin_bridge::PluginBridge::new(),
+            live_config_rows: Arc::new(Mutex::new(HashMap::new())),
+            cached_uuid_config_rows: Arc::new(Mutex::new(HashMap::new())),
+            live_plugin_settings_rows: Arc::new(Mutex::new(HashMap::new())),
+            plugin_has_settings: Arc::new(Mutex::new(HashMap::new())),
+            plugin_init_errors: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // 1. Keep configuration (delete_config = false)
+        let pid_keep = "com_test_KeepPlugin";
+        let p_keep_dir = plugins_dir.join(pid_keep);
+        let p_keep_data = data_root.join("plugin_data").join(pid_keep);
+        let p_keep_settings = data_root.join("settings").join("plugins").join(pid_keep);
+        for d in [&p_keep_dir, &p_keep_data, &p_keep_settings] {
+            fs::create_dir_all(d).expect("mkdir");
+            fs::write(d.join("config.json"), b"{}").expect("write");
+        }
+        let mut pm = make_pm(plugins_dir.clone());
+        pm.uninstall_plugin_with_options(pid_keep, false)
+            .expect("uninstall keeping config");
+        assert!(!p_keep_dir.exists(), "plugin installation dir should be removed");
+        assert!(p_keep_data.exists(), "plugin_data should be kept when delete_config=false");
+        assert!(p_keep_settings.exists(), "settings/plugins should be kept when delete_config=false");
+
+        // 2. Delete configuration (delete_config = true)
+        let pid_del = "com_test_DeletePlugin";
+        let p_del_dir = plugins_dir.join(pid_del);
+        let p_del_data = data_root.join("plugin_data").join(pid_del);
+        let p_del_settings = data_root.join("settings").join("plugins").join(pid_del);
+        for d in [&p_del_dir, &p_del_data, &p_del_settings] {
+            fs::create_dir_all(d).expect("mkdir");
+            fs::write(d.join("config.json"), b"{}").expect("write");
+        }
+        pm.uninstall_plugin_with_options(pid_del, true)
+            .expect("uninstall deleting config");
+        assert!(!p_del_dir.exists(), "plugin installation dir should be removed");
+        assert!(!p_del_data.exists(), "plugin_data MUST be destroyed when delete_config=true");
+        assert!(!p_del_settings.exists(), "settings/plugins MUST be destroyed when delete_config=true");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

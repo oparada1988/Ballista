@@ -958,11 +958,6 @@ paned > separator:hover {
     color: @ballista_fg_strong;
 }
 
-.store-detail-tagline {
-    font-size: 13px;
-    color: @ballista_fg_muted;
-}
-
 .store-device-note {
     font-size: 11.5px;
     color: @ballista_fg_subtle;
@@ -1003,32 +998,86 @@ paned > separator:hover {
     color: @ballista_fg_strong;
 }
 
-.btn-uninstall-soft {
-    background-color: rgba(220, 38, 38, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.45);
-    color: @destructive_color;
-    font-weight: 700;
-    border-radius: 9px;
-    padding: 6px 12px;
-    font-size: 12.5px;
-    min-height: 36px;
-}
-
-.btn-uninstall-soft:hover {
-    background-color: rgba(220, 38, 38, 0.30);
-    border-color: rgba(248, 113, 113, 0.72);
-    color: #ffffff;
-}
-
-.store-installed-pill {
+menubutton.store-installed-menu > button {
     background-color: rgba(34, 197, 94, 0.14);
     border: 1px solid rgba(34, 197, 94, 0.42);
     color: @success_color;
     font-weight: 700;
     border-radius: 9px;
-    padding: 6px 12px;
+    padding: 4px 10px 4px 12px;
     font-size: 12.5px;
     min-height: 36px;
+    box-shadow: none;
+    transition: all 120ms ease;
+}
+
+menubutton.store-installed-menu > button:hover,
+menubutton.store-installed-menu > button:checked {
+    background-color: rgba(34, 197, 94, 0.24);
+    border-color: rgba(34, 197, 94, 0.68);
+}
+
+.store-installed-sep {
+    background-color: rgba(34, 197, 94, 0.35);
+    min-width: 1px;
+    min-height: 14px;
+    margin: 0 1px;
+}
+
+splitbutton.store-update-split-btn {
+    background-color: #d97706;
+    color: #ffffff;
+    font-weight: 700;
+    border-radius: 9px;
+    min-height: 36px;
+    box-shadow: 0 0 10px rgba(217, 119, 6, 0.42);
+    transition: all 120ms ease;
+}
+
+splitbutton.store-update-split-btn:hover {
+    background-color: #f59e0b;
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.58);
+}
+
+splitbutton.store-update-split-btn > button,
+splitbutton.store-update-split-btn > menubutton > button {
+    background: transparent;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 12.5px;
+    min-height: 36px;
+    box-shadow: none;
+}
+
+splitbutton.store-update-split-btn > button {
+    padding: 4px 12px;
+}
+
+splitbutton.store-update-split-btn > menubutton > button {
+    padding: 4px 8px;
+}
+
+splitbutton.store-update-split-btn > button:hover,
+splitbutton.store-update-split-btn > menubutton > button:hover,
+splitbutton.store-update-split-btn > menubutton > button:checked {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+splitbutton.store-update-split-btn > separator {
+    background-color: rgba(255, 255, 255, 0.30);
+    margin: 7px 0;
+}
+
+.store-menu-destructive {
+    color: @destructive_color;
+    font-weight: 600;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+
+.store-menu-destructive:hover {
+    background-color: rgba(220, 38, 38, 0.18);
+    color: @destructive_color;
 }
 
 .store-star-filled {

@@ -386,6 +386,38 @@ struct DeviceSyncQueue {
     sync_gen: AtomicU64,
 }
 
+#[derive(Clone)]
+struct CachedLiveDialFrame {
+    action_uuid: String,
+    /// Straight-alpha RGBA pre-resized to `(slot_w, th)`.
+    rgba: Arc<Vec<u8>>,
+    /// Optional premultiplied BGRA persistent dial label overlay `(slot_w, th)`.
+    label_overlay: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone, Default)]
+struct TouchAnimOverlayState {
+    /// Monotonic counter bumped whenever any touchscreen overlay changes so the
+    /// hardware animation thread invalidates its per-frame JPEG cache cleanly.
+    rev: u64,
+    /// True when the active page hosts an exclusive panoramic Touch Strip action (e.g., TouchPulse).
+    is_strip_mode: bool,
+    /// Active panoramic Touch Strip action UUID (when `is_strip_mode` is true).
+    strip_action_uuid: Option<String>,
+    /// Native Cairo panoramic Touch Strip overlay (premultiplied BGRA, `tw x th`), if any.
+    strip_native_bgra: Option<Arc<Vec<u8>>>,
+    /// Optional legacy centered strip title overlay (premultiplied BGRA, `tw x th`) when no dials exist.
+    strip_title_bgra: Option<Arc<Vec<u8>>>,
+    /// Active per-dial action UUIDs (`dial_idx -> uuid`) on the current page.
+    dial_uuids: HashMap<usize, String>,
+    /// Static / native Cairo per-dial overlays (`dial_idx -> premultiplied BGRA (slot_w x th)`).
+    dial_static_bgra: HashMap<usize, Arc<Vec<u8>>>,
+    /// Optional explicit per-dial solid background colors (`dial_idx -> [r, g, b]`) for live dials.
+    dial_bgs: HashMap<usize, [u8; 3]>,
+    /// Latest live `SetFrame` overlays pushed by dial plugins (`dial_idx -> CachedLiveDialFrame`).
+    dial_live_frames: HashMap<usize, CachedLiveDialFrame>,
+}
+
 #[derive(Clone, Default)]
 struct LiveBackdropCache {
     /// Per-key custom background RGB (`bg_color`); absent keys default to pure `#000000` black.
@@ -412,6 +444,8 @@ struct LiveBackdropCache {
     /// Latest compositable full-strip straight-alpha RGBA buffer `(action_uuid, width, height, rgba)`
     /// pushed by an active Touch Strip plugin action so full-page syncs never flash blank.
     last_touch_strip_frame: Option<(String, u32, u32, Arc<Vec<u8>>)>,
+    /// Live overlay stack composited on top of every animated Touch Strip wallpaper frame.
+    touch_anim: TouchAnimOverlayState,
 }
 
 #[derive(Clone)]
@@ -3078,101 +3112,7 @@ impl HardwareManager {
         if is_cancelled() {
             return;
         }
-        if let Some((tw, th)) = kind.touchscreen_size() {
-            let touch_anim_id = format!("touch_{}", dev_path.display());
-
-            let touch_gif_path = profile
-                .current_page()
-                .filter(|p| p.dial_actions.is_empty() && !p.has_touch_strip_action())
-                .and_then(|p| p.touchscreen_action.as_ref())
-                .and_then(|a| a.active_appearance().icon_path.as_deref())
-                .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
-
-            if let Some(path) = touch_gif_path {
-                let already_running = {
-                    let anim_lock = self.active_animations.lock().unwrap();
-                    anim_lock
-                        .get(&touch_anim_id)
-                        .map(|(p, _)| p == path)
-                        .unwrap_or(false)
-                };
-                if already_running {
-                    return;
-                }
-                if GifAnimation::is_animated_media(path) {
-                    let stop_flag = Arc::new(AtomicBool::new(false));
-                    {
-                        let mut anim_lock = self.active_animations.lock().unwrap();
-                        if let Some((_, old_stop)) = anim_lock.remove(&touch_anim_id) {
-                            old_stop.store(true, Ordering::SeqCst);
-                        }
-                        anim_lock.insert(touch_anim_id.clone(), (path.to_string(), stop_flag.clone()));
-                    }
-
-                    let dev_arc_anim = dev_arc.clone();
-                    let path_str = path.to_string();
-
-                    thread::spawn(move || {
-                        if let Some(anim) = GifAnimation::load_touchscreen_gif(&path_str, kind) {
-                            let mut frame_idx = 0;
-                            let mut err_count: u32 = 0;
-                            while !stop_flag.load(Ordering::SeqCst) {
-                                let (ref jpeg, delay_ms) = anim.frames[frame_idx];
-                                match Self::write_touchscreen_image_direct(
-                                    dev_arc_anim.as_ref(),
-                                    kind,
-                                    0,
-                                    0,
-                                    tw as u16,
-                                    th as u16,
-                                    jpeg,
-                                ) {
-                                    Ok(()) => err_count = 0,
-                                    Err(e) if !stop_flag.load(Ordering::SeqCst) => {
-                                        err_count += 1;
-                                        if err_count == 1 || err_count % 25 == 0 {
-                                            tracing::warn!(
-                                                "Touchscreen GIF write failed (error #{}): {}",
-                                                err_count,
-                                                e
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {}
-                                }
-                                frame_idx = (frame_idx + 1) % anim.frames.len();
-                                sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
-                            }
-                        }
-                    });
-                    return;
-                }
-            }
-            let mut anim_lock = self.active_animations.lock().unwrap();
-            if let Some((_, stop_flag)) = anim_lock.remove(&touch_anim_id) {
-                stop_flag.store(true, Ordering::SeqCst);
-            }
-            drop(anim_lock);
-
-            let touch_jpeg =
-                self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
-            let res = Self::write_touchscreen_image_direct(
-                dev_arc.as_ref(),
-                kind,
-                0,
-                0,
-                tw as u16,
-                th as u16,
-                &touch_jpeg,
-            );
-            if let Err(e) = res {
-                tracing::error!(
-                    "Failed to write touchscreen image to {}: {}",
-                    dev_path.display(),
-                    e
-                );
-            }
-        }
+        self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
 
         // Stream Deck Neo 248x58 Info Bar LCD
         if is_cancelled() {
@@ -3488,6 +3428,663 @@ impl HardwareManager {
         }
     }
 
+    /// Porter-Duff `SRC_OVER` composites a Cairo premultiplied ARgb32 (little-endian BGRA)
+    /// sub-rectangle `(src_w x src_h)` onto `dst` starting at `(x_offset, y_offset)`.
+    fn blend_premul_bgra_over_rgb_xy(
+        dst: &mut ImageBuffer<Rgb<u8>, Vec<u8>>,
+        overlay_bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        x_offset: u32,
+        y_offset: u32,
+    ) {
+        let dst_w = dst.width();
+        let dst_h = dst.height();
+        let copy_w = src_w.min(dst_w.saturating_sub(x_offset));
+        let copy_h = src_h.min(dst_h.saturating_sub(y_offset));
+        let raw = dst.as_mut();
+        for y in 0..copy_h {
+            let dst_row = ((y_offset + y) * dst_w + x_offset) as usize * 3;
+            let src_row = (y * src_w) as usize * 4;
+            for x in 0..copy_w as usize {
+                let s = src_row + x * 4;
+                if s + 4 > overlay_bgra.len() {
+                    break;
+                }
+                let a = overlay_bgra[s + 3];
+                if a == 0 {
+                    continue;
+                }
+                let d = dst_row + x * 3;
+                if a == 255 {
+                    raw[d] = overlay_bgra[s + 2];
+                    raw[d + 1] = overlay_bgra[s + 1];
+                    raw[d + 2] = overlay_bgra[s];
+                } else {
+                    let inv_a = 255u16 - a as u16;
+                    raw[d] = overlay_bgra[s + 2]
+                        .saturating_add(((raw[d] as u16 * inv_a + 127) / 255) as u8);
+                    raw[d + 1] = overlay_bgra[s + 1]
+                        .saturating_add(((raw[d + 1] as u16 * inv_a + 127) / 255) as u8);
+                    raw[d + 2] = overlay_bgra[s]
+                        .saturating_add(((raw[d + 2] as u16 * inv_a + 127) / 255) as u8);
+                }
+            }
+        }
+    }
+
+    /// Straight-alpha composites a `(src_w x src_h)` RGBA sub-rectangle onto `dst`
+    /// starting at `(x_offset, y_offset)`.
+    fn blend_straight_rgba_over_rgb_xy(
+        dst: &mut ImageBuffer<Rgb<u8>, Vec<u8>>,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        x_offset: u32,
+        y_offset: u32,
+    ) {
+        let dst_w = dst.width();
+        let dst_h = dst.height();
+        let copy_w = src_w.min(dst_w.saturating_sub(x_offset));
+        let copy_h = src_h.min(dst_h.saturating_sub(y_offset));
+        let raw = dst.as_mut();
+        for y in 0..copy_h {
+            let dst_row = ((y_offset + y) * dst_w + x_offset) as usize * 3;
+            let src_row = (y * src_w) as usize * 4;
+            for x in 0..copy_w as usize {
+                let s = src_row + x * 4;
+                if s + 4 > rgba.len() {
+                    break;
+                }
+                let a = rgba[s + 3];
+                if a == 0 {
+                    continue;
+                }
+                let d = dst_row + x * 3;
+                if a == 255 {
+                    raw[d] = rgba[s];
+                    raw[d + 1] = rgba[s + 1];
+                    raw[d + 2] = rgba[s + 2];
+                } else {
+                    raw[d] = blend_channel(rgba[s], raw[d], a);
+                    raw[d + 1] = blend_channel(rgba[s + 1], raw[d + 1], a);
+                    raw[d + 2] = blend_channel(rgba[s + 2], raw[d + 2], a);
+                }
+            }
+        }
+    }
+
+    fn is_touch_anim_active(&self, dev_path: &Path) -> bool {
+        let touch_anim_id = format!("touch_{}", dev_path.display());
+        let anim_lock = self.active_animations.lock().unwrap();
+        anim_lock
+            .get(&touch_anim_id)
+            .map(|(_, stop_flag)| !stop_flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    fn render_touchscreen_native_strip_overlay_bgra(
+        device_key: &str,
+        tw: u32,
+        th: u32,
+        native_host: Option<&crate::native_sdk::NativePluginHost>,
+    ) -> Option<Arc<Vec<u8>>> {
+        let host = native_host?;
+        let surface = ImageSurface::create(Format::ARgb32, tw as i32, th as i32).ok()?;
+        let painted = {
+            let cr = Context::new(&surface).ok()?;
+            host.render_slot_visual(device_key, "touchscreen", &cr, tw as f64, th as f64)
+        };
+        if !painted {
+            return None;
+        }
+        Self::extract_cairo_argb32_tight(surface, tw, th).map(Arc::new)
+    }
+
+    fn render_touchscreen_strip_title_overlay_bgra(
+        page: &crate::models::Page,
+        tw: u32,
+        th: u32,
+    ) -> Option<Arc<Vec<u8>>> {
+        if !page.dial_actions.is_empty() {
+            return None;
+        }
+        let action = page.touchscreen_action.as_ref()?;
+        let app = action.active_appearance();
+        if !app.show_title || app.title.is_empty() {
+            return None;
+        }
+        let surface = ImageSurface::create(Format::ARgb32, tw as i32, th as i32).ok()?;
+        {
+            let cr = Context::new(&surface).ok()?;
+            let layout = pc::create_layout(&cr);
+            let mut font_desc = pango::FontDescription::new();
+            font_desc.set_family(&app.font_family);
+            font_desc.set_size(15 * pango::SCALE);
+            font_desc.set_weight(pango::Weight::Bold);
+            layout.set_font_description(Some(&font_desc));
+            layout.set_text(&app.title);
+            layout.set_alignment(pango::Alignment::Center);
+            layout.set_width((tw as i32) * pango::SCALE);
+
+            let (fg_r, fg_g, fg_b) = parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
+            cr.set_source_rgb(fg_r, fg_g, fg_b);
+            cr.move_to(0.0, 36.0);
+            pc::show_layout(&cr, &layout);
+        }
+        Self::extract_cairo_argb32_tight(surface, tw, th).map(Arc::new)
+    }
+
+    fn render_dial_slot_overlay_bgra(
+        device_key: &str,
+        page: &crate::models::Page,
+        dial_idx: usize,
+        slot_w: u32,
+        th: u32,
+        native_host: Option<&crate::native_sdk::NativePluginHost>,
+    ) -> Option<Arc<Vec<u8>>> {
+        if !page.dial_actions.contains_key(&dial_idx) {
+            return None;
+        }
+        let surface = ImageSurface::create(Format::ARgb32, slot_w as i32, th as i32).ok()?;
+        {
+            let cr = Context::new(&surface).ok()?;
+            Self::paint_touchscreen_dial_slot(
+                &cr,
+                device_key,
+                page,
+                dial_idx,
+                0.0,
+                slot_w as f64,
+                th as f64,
+                native_host,
+            );
+        }
+        Self::extract_cairo_argb32_tight(surface, slot_w, th).map(Arc::new)
+    }
+
+    /// Rebuilds transparent overlay layers for the animated Touch Strip wallpaper compositor
+    /// without holding `live_backdrops` during Cairo/Pango rendering, preserving matching live
+    /// `SetFrame` overlays (e.g., TouchPulse or OBS/WaveController dials) across updates.
+    fn refresh_touch_anim_overlays(
+        &self,
+        dev_path: &Path,
+        device_key: &str,
+        kind: DeviceKind,
+        profile: &Profile,
+    ) {
+        let Some((tw, th)) = kind.touchscreen_size() else {
+            return;
+        };
+        let Some(page) = profile.current_page() else {
+            return;
+        };
+        let native_host = self.get_native_host();
+        let is_strip_mode = page.has_touch_strip_action();
+        let strip_action_uuid = if is_strip_mode {
+            page.touchscreen_action.as_ref().map(|a| a.uuid.clone())
+        } else {
+            None
+        };
+        let strip_native_bgra = if is_strip_mode {
+            Self::render_touchscreen_native_strip_overlay_bgra(
+                device_key,
+                tw,
+                th,
+                native_host.as_ref(),
+            )
+        } else {
+            None
+        };
+        let strip_title_bgra = if !is_strip_mode {
+            Self::render_touchscreen_strip_title_overlay_bgra(page, tw, th)
+        } else {
+            None
+        };
+
+        let dial_count = kind.dial_count().max(1);
+        let slot_w = tw / (dial_count as u32);
+        let mut dial_uuids = HashMap::new();
+        let mut dial_static_bgra = HashMap::new();
+        let mut dial_bgs = HashMap::new();
+        let mut dial_custom_override = HashSet::new();
+        let mut dial_label_overlays: HashMap<usize, Option<Arc<Vec<u8>>>> = HashMap::new();
+
+        if !is_strip_mode {
+            for i in 0..dial_count {
+                if let Some(act) = page.dial_actions.get(&i) {
+                    dial_uuids.insert(i, act.uuid.clone());
+                    let app = act.active_appearance();
+                    if app.custom_icon_override {
+                        dial_custom_override.insert(i);
+                    }
+                    if let Some(rgb) = app.bg_color.as_deref().and_then(parse_hex_rgb_u8) {
+                        dial_bgs.insert(i, rgb);
+                    }
+                    if let Some(bgra) = Self::render_dial_slot_overlay_bgra(
+                        device_key,
+                        page,
+                        i,
+                        slot_w,
+                        th,
+                        native_host.as_ref(),
+                    ) {
+                        dial_static_bgra.insert(i, bgra);
+                    }
+                    dial_label_overlays.insert(
+                        i,
+                        self.get_or_render_dial_label_overlay(dev_path, i, slot_w, th, app),
+                    );
+                }
+            }
+        }
+
+        let mut lock = self.live_backdrops.lock().unwrap();
+        let entry = lock.entry(dev_path.to_path_buf()).or_default();
+        let old_strip_uuid = entry.touch_anim.strip_action_uuid.clone();
+        let old_dial_uuids = std::mem::replace(&mut entry.touch_anim.dial_uuids, dial_uuids);
+
+        entry.touch_anim.is_strip_mode = is_strip_mode;
+        entry.touch_anim.strip_action_uuid = strip_action_uuid.clone();
+        entry.touch_anim.strip_native_bgra = strip_native_bgra;
+        entry.touch_anim.strip_title_bgra = strip_title_bgra;
+        entry.touch_anim.dial_static_bgra = dial_static_bgra;
+        entry.touch_anim.dial_bgs = dial_bgs;
+
+        if is_strip_mode {
+            if let Some((ref cached_uuid, _, _, _)) = entry.last_touch_strip_frame {
+                let uuid_mismatch = !cached_uuid.is_empty()
+                    && strip_action_uuid.as_deref() != Some(cached_uuid.as_str());
+                let action_swapped =
+                    old_strip_uuid.is_some() && old_strip_uuid != strip_action_uuid;
+                if uuid_mismatch || (cached_uuid.is_empty() && action_swapped) {
+                    entry.last_touch_strip_frame = None;
+                }
+            }
+        } else {
+            entry.touch_anim.dial_live_frames.retain(|idx, live| {
+                let Some(new_uuid) = entry.touch_anim.dial_uuids.get(idx) else {
+                    return false;
+                };
+                if dial_custom_override.contains(idx) {
+                    return false;
+                }
+                if let Some(old_uuid) = old_dial_uuids.get(idx) {
+                    if old_uuid != new_uuid {
+                        return false;
+                    }
+                }
+                if !live.action_uuid.is_empty() && &live.action_uuid != new_uuid {
+                    return false;
+                }
+                true
+            });
+            for (idx, live) in entry.touch_anim.dial_live_frames.iter_mut() {
+                if let Some(lbl) = dial_label_overlays.get(idx) {
+                    live.label_overlay = lbl.clone();
+                }
+            }
+        }
+
+        entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+    }
+
+    fn refresh_single_dial_anim_overlay(
+        &self,
+        dev_path: &Path,
+        device_key: &str,
+        kind: DeviceKind,
+        profile: &Profile,
+        dial_idx: usize,
+    ) {
+        let Some((tw, th)) = kind.touchscreen_size() else {
+            return;
+        };
+        let dial_count = kind.dial_count();
+        if dial_count == 0 || dial_idx >= dial_count {
+            return;
+        }
+        let Some(page) = profile.current_page() else {
+            return;
+        };
+        let slot_w = tw / (dial_count as u32);
+        let native_host = self.get_native_host();
+
+        let (new_uuid, custom_override, dial_bg, static_bgra, label_overlay) =
+            if let Some(act) = page.dial_actions.get(&dial_idx) {
+                let app = act.active_appearance();
+                let bg = app.bg_color.as_deref().and_then(parse_hex_rgb_u8);
+                let bgra = Self::render_dial_slot_overlay_bgra(
+                    device_key,
+                    page,
+                    dial_idx,
+                    slot_w,
+                    th,
+                    native_host.as_ref(),
+                );
+                let lbl = self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app);
+                (Some(act.uuid.clone()), app.custom_icon_override, bg, bgra, lbl)
+            } else {
+                (None, false, None, None, None)
+            };
+
+        let mut lock = self.live_backdrops.lock().unwrap();
+        let entry = lock.entry(dev_path.to_path_buf()).or_default();
+        let old_uuid = entry.touch_anim.dial_uuids.get(&dial_idx).cloned();
+
+        if let Some(ref uuid) = new_uuid {
+            entry.touch_anim.dial_uuids.insert(dial_idx, uuid.clone());
+        } else {
+            entry.touch_anim.dial_uuids.remove(&dial_idx);
+        }
+        if let Some(bgra) = static_bgra {
+            entry.touch_anim.dial_static_bgra.insert(dial_idx, bgra);
+        } else {
+            entry.touch_anim.dial_static_bgra.remove(&dial_idx);
+        }
+        if let Some(bg) = dial_bg {
+            entry.touch_anim.dial_bgs.insert(dial_idx, bg);
+        } else {
+            entry.touch_anim.dial_bgs.remove(&dial_idx);
+        }
+
+        let clear_live = new_uuid.is_none()
+            || custom_override
+            || old_uuid.as_ref().is_some_and(|old| Some(old) != new_uuid.as_ref());
+        if clear_live {
+            entry.touch_anim.dial_live_frames.remove(&dial_idx);
+        } else if let Some(live) = entry.touch_anim.dial_live_frames.get_mut(&dial_idx) {
+            if let Some(ref uuid) = new_uuid {
+                if !live.action_uuid.is_empty() && &live.action_uuid != uuid {
+                    entry.touch_anim.dial_live_frames.remove(&dial_idx);
+                } else {
+                    live.label_overlay = label_overlay;
+                }
+            }
+        }
+
+        entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+    }
+
+    /// Composites the active panoramic Touch Strip action (e.g., TouchPulse or native strip)
+    /// OR per-dial overlays (live `SetFrame` cards, native Cairo dials, static icons/labels)
+    /// directly on top of a single logical animated wallpaper RGB frame (`tw x th`).
+    fn composite_touch_anim_frame(
+        base: &ImageBuffer<Rgb<u8>, Vec<u8>>,
+        dial_count: usize,
+        overlay: &TouchAnimOverlayState,
+        last_strip_frame: Option<&(String, u32, u32, Arc<Vec<u8>>)>,
+    ) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
+        let (tw, th) = base.dimensions();
+        let mut frame = base.clone();
+
+        if overlay.is_strip_mode {
+            if let Some(ref native_bgra) = overlay.strip_native_bgra {
+                Self::blend_premul_bgra_over_rgb(&mut frame, native_bgra);
+            } else if let Some((uuid, fw, fh, rgba)) = last_strip_frame {
+                let uuid_ok = uuid.is_empty()
+                    || overlay.strip_action_uuid.as_deref() == Some(uuid.as_str());
+                if uuid_ok {
+                    if let Some(comp) = Self::composite_rgba_over_touch_backdrop_xy(
+                        rgba,
+                        *fw,
+                        *fh,
+                        tw,
+                        th,
+                        Some(&frame),
+                        0,
+                        0,
+                    ) {
+                        frame = comp;
+                    }
+                }
+            }
+            return frame;
+        }
+
+        if overlay.dial_uuids.is_empty() {
+            if let Some(ref title_bgra) = overlay.strip_title_bgra {
+                Self::blend_premul_bgra_over_rgb(&mut frame, title_bgra);
+            }
+            return frame;
+        }
+
+        let slots = dial_count.max(1);
+        let slot_w = tw / (slots as u32);
+        for i in 0..slots {
+            let x_pos = (i as u32) * slot_w;
+            let live_match = overlay.dial_live_frames.get(&i).filter(|live| {
+                overlay.dial_uuids.get(&i).is_some_and(|cur_uuid| {
+                    live.action_uuid.is_empty() || &live.action_uuid == cur_uuid
+                })
+            });
+
+            if let Some(live) = live_match {
+                if let Some(bg) = overlay.dial_bgs.get(&i) {
+                    let max_x = (x_pos + slot_w).min(tw);
+                    for y in 0..th {
+                        for x in x_pos..max_x {
+                            frame.put_pixel(x, y, Rgb(*bg));
+                        }
+                    }
+                }
+                Self::blend_straight_rgba_over_rgb_xy(&mut frame, &live.rgba, slot_w, th, x_pos, 0);
+                if let Some(ref lbl_bgra) = live.label_overlay {
+                    Self::blend_premul_bgra_over_rgb_xy(&mut frame, lbl_bgra, slot_w, th, x_pos, 0);
+                }
+            } else if let Some(ref static_bgra) = overlay.dial_static_bgra.get(&i) {
+                Self::blend_premul_bgra_over_rgb_xy(&mut frame, static_bgra, slot_w, th, x_pos, 0);
+            }
+        }
+
+        frame
+    }
+
+    /// Synchronizes the Stream Deck + / + XL touchscreen strip, supporting animated GIF/WebP/APNG
+    /// wallpapers seamlessly underneath panoramic Touch Strip actions (e.g., TouchPulse),
+    /// per-dial actions (static, native Cairo, and live `SetFrame`), or an empty strip.
+    fn sync_touchscreen_strip(
+        &self,
+        dev_path: &Path,
+        dev_arc: &Arc<dyn DeckDevice>,
+        device_key: &str,
+        kind: DeviceKind,
+        profile: &Profile,
+    ) {
+        let Some((tw, th)) = kind.touchscreen_size() else {
+            return;
+        };
+        let touch_anim_id = format!("touch_{}", dev_path.display());
+
+        // Always keep animated-wallpaper overlay state fresh (panoramic Touch Strip & per-dial layers)
+        self.refresh_touch_anim_overlays(dev_path, device_key, kind, profile);
+
+        let touch_app = profile
+            .current_page()
+            .and_then(|p| p.touchscreen_action.as_ref())
+            .map(|a| a.active_appearance());
+        let touch_gif_path = touch_app
+            .and_then(|a| a.icon_path.as_deref())
+            .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
+        let strip_bg = touch_app
+            .and_then(|a| a.bg_color.as_deref())
+            .and_then(parse_hex_rgb_u8);
+
+        if let Some(path) = touch_gif_path {
+            let file_sig = Self::wallpaper_cache_key(path, tw, th)
+                .unwrap_or_else(|| path.to_string());
+            let anim_key = format!("{file_sig}|bg={strip_bg:?}");
+
+            let already_running = {
+                let anim_lock = self.active_animations.lock().unwrap();
+                anim_lock
+                    .get(&touch_anim_id)
+                    .map(|(k, stop)| k == &anim_key && !stop.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+            };
+            if already_running {
+                // Existing thread automatically picks up updated overlays via `touch_anim.rev`
+                return;
+            }
+
+            if GifAnimation::is_animated_media(path) {
+                if let Some(anim) = GifAnimation::load_touchscreen_rgb_frames(path, kind, strip_bg) {
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut anim_lock = self.active_animations.lock().unwrap();
+                        if let Some((_, old_stop)) = anim_lock.remove(&touch_anim_id) {
+                            old_stop.store(true, Ordering::SeqCst);
+                        }
+                        anim_lock.insert(touch_anim_id.clone(), (anim_key, stop_flag.clone()));
+                    }
+
+                    let dev_arc_anim = dev_arc.clone();
+                    let dev_path_anim = dev_path.to_path_buf();
+                    let live_backdrops_anim = self.live_backdrops.clone();
+                    let suspended_anim = self.suspended.clone();
+                    let branding_anim = self.branding_locked.clone();
+                    let dial_count = kind.dial_count();
+                    let rot_ccw = kind.touchscreen_rotation_ccw();
+
+                    thread::spawn(move || {
+                        let frame_count = anim.frames.len();
+                        if frame_count == 0 {
+                            return;
+                        }
+                        let mut frame_idx = 0usize;
+                        let mut err_count: u32 = 0;
+                        let mut cached_rev: u64 = u64::MAX;
+                        let mut cached_jpegs: Vec<Option<Arc<Vec<u8>>>> = vec![None; frame_count];
+
+                        while !stop_flag.load(Ordering::SeqCst) {
+                            let delay_ms = anim.frames[frame_idx].1;
+                            if suspended_anim.load(Ordering::SeqCst)
+                                || branding_anim.load(Ordering::SeqCst)
+                            {
+                                sleep_interruptible(&stop_flag, Duration::from_millis(50));
+                                continue;
+                            }
+
+                            let jpeg: Arc<Vec<u8>> = {
+                                let snapshot = {
+                                    let lock = live_backdrops_anim.lock().unwrap();
+                                    if let Some(cache) = lock.get(&dev_path_anim) {
+                                        let cur_rev = cache.touch_anim.rev;
+                                        if cur_rev == cached_rev {
+                                            if let Some(ref hit) = cached_jpegs[frame_idx] {
+                                                Ok(hit.clone())
+                                            } else {
+                                                Err((
+                                                    cur_rev,
+                                                    cache.touch_anim.clone(),
+                                                    cache.last_touch_strip_frame.clone(),
+                                                ))
+                                            }
+                                        } else {
+                                            Err((
+                                                cur_rev,
+                                                cache.touch_anim.clone(),
+                                                cache.last_touch_strip_frame.clone(),
+                                            ))
+                                        }
+                                    } else {
+                                        Err((0, TouchAnimOverlayState::default(), None))
+                                    }
+                                };
+
+                                match snapshot {
+                                    Ok(hit) => hit,
+                                    Err((cur_rev, overlay, last_strip)) => {
+                                        if cur_rev != cached_rev {
+                                            for slot in &mut cached_jpegs {
+                                                *slot = None;
+                                            }
+                                            cached_rev = cur_rev;
+                                        }
+                                        let composited = Self::composite_touch_anim_frame(
+                                            &anim.frames[frame_idx].0,
+                                            dial_count,
+                                            &overlay,
+                                            last_strip.as_ref(),
+                                        );
+                                        let transformed = apply_hardware_transform(
+                                            composited,
+                                            rot_ccw,
+                                            false,
+                                            false,
+                                        );
+                                        let enc = Arc::new(encode_hardware_image(
+                                            &transformed,
+                                            KeyImageFormat::Jpeg,
+                                            90,
+                                        ));
+                                        cached_jpegs[frame_idx] = Some(enc.clone());
+                                        enc
+                                    }
+                                }
+                            };
+
+                            if stop_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+
+                            match Self::write_touchscreen_image_direct(
+                                dev_arc_anim.as_ref(),
+                                kind,
+                                0,
+                                0,
+                                tw as u16,
+                                th as u16,
+                                &jpeg,
+                            ) {
+                                Ok(()) => err_count = 0,
+                                Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                    err_count += 1;
+                                    if err_count == 1 || err_count % 25 == 0 {
+                                        tracing::warn!(
+                                            "Touchscreen GIF write failed (error #{}): {}",
+                                            err_count,
+                                            e
+                                        );
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            frame_idx = (frame_idx + 1) % frame_count;
+                            sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+
+        let mut anim_lock = self.active_animations.lock().unwrap();
+        if let Some((_, stop_flag)) = anim_lock.remove(&touch_anim_id) {
+            stop_flag.store(true, Ordering::SeqCst);
+        }
+        drop(anim_lock);
+
+        let touch_jpeg =
+            self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
+        let res = Self::write_touchscreen_image_direct(
+            dev_arc.as_ref(),
+            kind,
+            0,
+            0,
+            tw as u16,
+            th as u16,
+            &touch_jpeg,
+        );
+        if let Err(e) = res {
+            tracing::error!(
+                "Failed to write touchscreen image to {}: {}",
+                dev_path.display(),
+                e
+            );
+        }
+    }
+
     fn get_or_render_key_label_overlay(
         &self,
         dev_path: &Path,
@@ -3692,6 +4289,26 @@ impl HardwareManager {
                 let slot_w = tw / (dial_count as u32);
                 let x_pos = (dial_idx as u32) * slot_w;
                 let label_sig = appearance.and_then(|app| Self::appearance_label_sig(slot_w, th, app));
+                let dial_label_overlay = appearance.and_then(|app| {
+                    self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app)
+                });
+                if let Some(resized_rgba) = Self::resize_rgba_if_needed(rgba, width, height, slot_w, th) {
+                    let mut lock = self.live_backdrops.lock().unwrap();
+                    let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                    entry.touch_anim.dial_live_frames.insert(
+                        dial_idx,
+                        CachedLiveDialFrame {
+                            action_uuid: action_uuid.unwrap_or("").to_string(),
+                            rgba: Arc::new(resized_rgba.into_owned()),
+                            label_overlay: dial_label_overlay.clone(),
+                        },
+                    );
+                    entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+                }
+                if self.is_touch_anim_active(dev_path) {
+                    // Animated Touch Strip wallpaper loop composites this live dial on its next tick.
+                    return;
+                }
                 let dial_hash = Self::hash_live_key_frame(
                     kind,
                     rgba,
@@ -3725,12 +4342,8 @@ impl HardwareManager {
                     ) else {
                         return;
                     };
-                    if let Some(app) = appearance {
-                        if let Some(overlay) =
-                            self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app)
-                        {
-                            Self::blend_premul_bgra_over_rgb(&mut rgb, &overlay);
-                        }
+                    if let Some(overlay) = dial_label_overlay {
+                        Self::blend_premul_bgra_over_rgb(&mut rgb, &overlay);
                     }
                     let transformed =
                         apply_hardware_transform(rgb, kind.touchscreen_rotation_ccw(), false, false);
@@ -3764,16 +4377,6 @@ impl HardwareManager {
             let Some((tw, th)) = kind.touchscreen_size() else {
                 return;
             };
-            // Cancel any legacy animated wallpaper GIF thread on this touchscreen
-            {
-                let mut anim_lock = self.active_animations.lock().unwrap();
-                if !anim_lock.is_empty() {
-                    let touch_anim_id = format!("touch_{}", dev_path.display());
-                    if let Some((_, stop_flag)) = anim_lock.remove(&touch_anim_id) {
-                        stop_flag.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
 
             let (dst_x, dst_y, dst_w, dst_h, is_full_strip) = match region {
                 Some((rx, ry)) => {
@@ -3811,24 +4414,42 @@ impl HardwareManager {
                     let uuid_s = action_uuid.unwrap_or("").to_string();
                     entry.last_touch_strip_frame =
                         Some((uuid_s, width, height, Arc::new(rgba.to_vec())));
-                } else if let Some((_, cw, ch, ref mut cached_rgba)) = entry.last_touch_strip_frame {
-                    if cw == tw && ch == th && width == dst_w && height == dst_h {
-                        let buf = Arc::make_mut(cached_rgba);
-                        for row in 0..dst_h {
-                            let src_off = (row * dst_w * 4) as usize;
-                            let dst_off = (((dst_y + row) * tw + dst_x) * 4) as usize;
-                            let len = (dst_w * 4) as usize;
-                            if src_off + len <= rgba.len() && dst_off + len <= buf.len() {
-                                buf[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
+                } else {
+                    if entry.last_touch_strip_frame.is_none() {
+                        let uuid_s = action_uuid.unwrap_or("").to_string();
+                        entry.last_touch_strip_frame = Some((
+                            uuid_s,
+                            tw,
+                            th,
+                            Arc::new(vec![0u8; (tw as usize) * (th as usize) * 4]),
+                        ));
+                    }
+                    if let Some((_, cw, ch, ref mut cached_rgba)) = entry.last_touch_strip_frame {
+                        if cw == tw && ch == th && width == dst_w && height == dst_h {
+                            let buf = Arc::make_mut(cached_rgba);
+                            for row in 0..dst_h {
+                                let src_off = (row * dst_w * 4) as usize;
+                                let dst_off = (((dst_y + row) * tw + dst_x) * 4) as usize;
+                                let len = (dst_w * 4) as usize;
+                                if src_off + len <= rgba.len() && dst_off + len <= buf.len() {
+                                    buf[dst_off..dst_off + len]
+                                        .copy_from_slice(&rgba[src_off..src_off + len]);
+                                }
                             }
                         }
                     }
                 }
+                entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
                 (
                     entry.touch_strip_rgb.clone(),
                     entry.encoded_touch_strip_frames.get(&strip_hash).cloned(),
                 )
             };
+
+            if self.is_touch_anim_active(dev_path) {
+                // Animated Touch Strip wallpaper loop composites `last_touch_strip_frame` on its next tick.
+                return;
+            }
 
             let encoded = if let Some(cached) = cached_encoded {
                 cached
@@ -4007,6 +4628,12 @@ impl HardwareManager {
                 return;
             }
             if let Ok(dial_idx) = dial_str.parse::<usize>() {
+                if self.is_touch_anim_active(dev_path) {
+                    self.refresh_single_dial_anim_overlay(
+                        dev_path, device_key, kind, profile, dial_idx,
+                    );
+                    return;
+                }
                 if let Some((x_pos, y_pos, seg_w, seg_h, seg_jpeg)) =
                     self.render_touchscreen_segment_jpeg(device_key, kind, profile, dial_idx)
                 {
@@ -4049,25 +4676,7 @@ impl HardwareManager {
                 }
             }
         } else if slot == "touchscreen" {
-            if let Some((tw, th)) = kind.touchscreen_size() {
-                let touch_jpeg =
-                    self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
-                if let Err(e) = Self::write_touchscreen_image_direct(
-                    dev_arc.as_ref(),
-                    kind,
-                    0,
-                    0,
-                    tw as u16,
-                    th as u16,
-                    &touch_jpeg,
-                ) {
-                    tracing::warn!(
-                        "Failed to update touchscreen strip on {}: {}",
-                        dev_path.display(),
-                        e
-                    );
-                }
-            }
+            self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
         }
     }
 
@@ -4904,5 +5513,228 @@ mod tests {
             false,
         );
         assert_eq!(rotated_xl.dimensions(), (100, 1200));
+    }
+
+    #[test]
+    fn animated_touch_wallpaper_composites_panoramic_strip_and_dial_overlays_cleanly() {
+        use crate::models::{KeyAction, Profile};
+
+        // Two distinct animated wallpaper frames (800x100) simulating motion between frames
+        let frame_a: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(800, 100, Rgb([20, 40, 80]));
+        let frame_b: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(800, 100, Rgb([90, 30, 140]));
+
+        // 1. Panoramic Touch Strip mode (e.g. TouchPulse transparent RGBA overlay)
+        let mut touchpulse_rgba = vec![0u8; 800 * 100 * 4];
+        for y in 20..80 {
+            for x in 100..250 {
+                let off = (y * 800 + x) * 4;
+                touchpulse_rgba[off..off + 4].copy_from_slice(&[240, 200, 40, 255]);
+            }
+        }
+        let strip_frame = (
+            "strip-uuid-1".to_string(),
+            800u32,
+            100u32,
+            Arc::new(touchpulse_rgba),
+        );
+        let mut strip_overlay = TouchAnimOverlayState {
+            rev: 1,
+            is_strip_mode: true,
+            strip_action_uuid: Some("strip-uuid-1".to_string()),
+            ..Default::default()
+        };
+        // Even if stale dial overlays are present in state, panoramic strip mode MUST mask them
+        let red_dial_bgra = vec![0u8, 0u8, 255u8, 255u8].repeat(200 * 100);
+        strip_overlay.dial_uuids.insert(3, "dial-3".to_string());
+        strip_overlay
+            .dial_static_bgra
+            .insert(3, Arc::new(red_dial_bgra.clone()));
+
+        let comp_a = HardwareManager::composite_touch_anim_frame(
+            &frame_a,
+            4,
+            &strip_overlay,
+            Some(&strip_frame),
+        );
+        let comp_b = HardwareManager::composite_touch_anim_frame(
+            &frame_b,
+            4,
+            &strip_overlay,
+            Some(&strip_frame),
+        );
+        // Opaque TouchPulse widget renders identically on top of both frames
+        assert_eq!(comp_a.get_pixel(150, 50).0, [240, 200, 40]);
+        assert_eq!(comp_b.get_pixel(150, 50).0, [240, 200, 40]);
+        // Transparent background reveals each animated frame underneath (and masks dial 3 at x=700)
+        assert_eq!(comp_a.get_pixel(700, 50).0, [20, 40, 80]);
+        assert_eq!(comp_b.get_pixel(700, 50).0, [90, 30, 140]);
+
+        // Mismatched strip UUID must not bleed stale TouchPulse frames onto a different strip action
+        let mut other_strip_overlay = strip_overlay.clone();
+        other_strip_overlay.strip_action_uuid = Some("strip-uuid-2".to_string());
+        let comp_mismatch = HardwareManager::composite_touch_anim_frame(
+            &frame_a,
+            4,
+            &other_strip_overlay,
+            Some(&strip_frame),
+        );
+        assert_eq!(comp_mismatch.get_pixel(150, 50).0, [20, 40, 80]);
+
+        // 2. Dial Actions mode: mix of live SetFrame dial (0), static/native BGRA dial (1),
+        //    live SetFrame dial with explicit bg_color (2), and empty dial slot (3)
+        let mut dial_overlay = TouchAnimOverlayState {
+            rev: 2,
+            is_strip_mode: false,
+            ..Default::default()
+        };
+        dial_overlay.dial_uuids.insert(0, "dial-live-0".to_string());
+        dial_overlay.dial_uuids.insert(1, "dial-static-1".to_string());
+        dial_overlay.dial_uuids.insert(2, "dial-live-bg-2".to_string());
+
+        // Dial 0: transparent left half, opaque cyan right half + white premul label dot at (20, 20)
+        let mut dial0_rgba = vec![0u8; 200 * 100 * 4];
+        for y in 0..100 {
+            for x in 100..200 {
+                let off = (y * 200 + x) * 4;
+                dial0_rgba[off..off + 4].copy_from_slice(&[0, 210, 240, 255]);
+            }
+        }
+        let mut dial0_lbl_bgra = vec![0u8; 200 * 100 * 4];
+        let lbl_off = (20 * 200 + 20) * 4;
+        dial0_lbl_bgra[lbl_off..lbl_off + 4].copy_from_slice(&[255, 255, 255, 255]);
+        dial_overlay.dial_live_frames.insert(
+            0,
+            CachedLiveDialFrame {
+                action_uuid: "dial-live-0".to_string(),
+                rgba: Arc::new(dial0_rgba),
+                label_overlay: Some(Arc::new(dial0_lbl_bgra)),
+            },
+        );
+
+        // Dial 1: static premultiplied BGRA with opaque green center box (50..150) & transparent border
+        let mut dial1_bgra = vec![0u8; 200 * 100 * 4];
+        for y in 25..75 {
+            for x in 50..150 {
+                let off = (y * 200 + x) * 4;
+                dial1_bgra[off..off + 4].copy_from_slice(&[30, 220, 40, 255]); // BGRA -> RGB(40, 220, 30)
+            }
+        }
+        dial_overlay
+            .dial_static_bgra
+            .insert(1, Arc::new(dial1_bgra));
+
+        // Dial 2: explicit red dial bg_color + fully transparent live frame -> red tile fills dial 2
+        dial_overlay.dial_bgs.insert(2, [200, 15, 25]);
+        dial_overlay.dial_live_frames.insert(
+            2,
+            CachedLiveDialFrame {
+                action_uuid: "dial-live-bg-2".to_string(),
+                rgba: Arc::new(vec![0u8; 200 * 100 * 4]),
+                label_overlay: None,
+            },
+        );
+
+        let comp_dials_a =
+            HardwareManager::composite_touch_anim_frame(&frame_a, 4, &dial_overlay, None);
+        let comp_dials_b =
+            HardwareManager::composite_touch_anim_frame(&frame_b, 4, &dial_overlay, None);
+
+        // Dial 0 transparent area shows live animated wallpaper, label dot shows white, right half shows cyan
+        assert_eq!(comp_dials_a.get_pixel(10, 50).0, [20, 40, 80]);
+        assert_eq!(comp_dials_b.get_pixel(10, 50).0, [90, 30, 140]);
+        assert_eq!(comp_dials_a.get_pixel(20, 20).0, [255, 255, 255]);
+        assert_eq!(comp_dials_a.get_pixel(150, 50).0, [0, 210, 240]);
+
+        // Dial 1 transparent border shows animated wallpaper, center box shows RGB(40, 220, 30)
+        assert_eq!(comp_dials_a.get_pixel(210, 10).0, [20, 40, 80]);
+        assert_eq!(comp_dials_b.get_pixel(210, 10).0, [90, 30, 140]);
+        assert_eq!(comp_dials_a.get_pixel(300, 50).0, [40, 220, 30]);
+
+        // Dial 2 explicit bg_color fills its slot cleanly
+        assert_eq!(comp_dials_a.get_pixel(500, 50).0, [200, 15, 25]);
+
+        // Dial 3 empty slot passes animated wallpaper through untouched
+        assert_eq!(comp_dials_a.get_pixel(700, 50).0, [20, 40, 80]);
+        assert_eq!(comp_dials_b.get_pixel(700, 50).0, [90, 30, 140]);
+
+        // 3. Verify refresh_touch_anim_overlays & refresh_single_dial_anim_overlay lifecycle
+        let hw = HardwareManager::new();
+        let dev_path = PathBuf::from("/dev/hidraw-test-anim");
+        let mut prof = Profile::new_for_device("SD+ Anim", DeviceKind::StreamDeckPlus);
+        let dial_a = KeyAction::new("test", "Test", "dial_a", "Dial A");
+        let dial_a_uuid = dial_a.uuid.clone();
+        prof.pages[0].dial_actions.insert(0, dial_a);
+
+        hw.refresh_touch_anim_overlays(&dev_path, "dev-plus", DeviceKind::StreamDeckPlus, &prof);
+        // Simulate a live SetFrame arriving on dial 0
+        {
+            let mut lock = hw.live_backdrops.lock().unwrap();
+            let entry = lock.entry(dev_path.clone()).or_default();
+            entry.touch_anim.dial_live_frames.insert(
+                0,
+                CachedLiveDialFrame {
+                    action_uuid: dial_a_uuid.clone(),
+                    rgba: Arc::new(vec![0u8; 200 * 100 * 4]),
+                    label_overlay: None,
+                },
+            );
+        }
+        // Refreshing the same dial UUID preserves its live frame and bumps rev
+        let rev_before = hw
+            .live_backdrops
+            .lock()
+            .unwrap()
+            .get(&dev_path)
+            .unwrap()
+            .touch_anim
+            .rev;
+        hw.refresh_single_dial_anim_overlay(
+            &dev_path,
+            "dev-plus",
+            DeviceKind::StreamDeckPlus,
+            &prof,
+            0,
+        );
+        {
+            let lock = hw.live_backdrops.lock().unwrap();
+            let st = &lock.get(&dev_path).unwrap().touch_anim;
+            assert!(st.rev > rev_before);
+            assert!(st.dial_live_frames.contains_key(&0));
+        }
+
+        // Replacing dial 0 with a new action UUID evicts the stale live dial frame immediately
+        let dial_b = KeyAction::new("test", "Test", "dial_b", "Dial B");
+        prof.pages[0].dial_actions.insert(0, dial_b);
+        hw.refresh_single_dial_anim_overlay(
+            &dev_path,
+            "dev-plus",
+            DeviceKind::StreamDeckPlus,
+            &prof,
+            0,
+        );
+        {
+            let lock = hw.live_backdrops.lock().unwrap();
+            let st = &lock.get(&dev_path).unwrap().touch_anim;
+            assert!(!st.dial_live_frames.contains_key(&0));
+        }
+
+        // Adding TouchPulse switches touch_anim into strip mode without losing overlay state
+        let strip_act = KeyAction::new(
+            "com_oparada_TouchBarInfo",
+            "TouchPulse",
+            "com_oparada_TouchBarInfo::TouchBarInfoAction",
+            "TouchPulse",
+        );
+        let strip_uuid = strip_act.uuid.clone();
+        prof.pages[0].touchscreen_action = Some(strip_act);
+        hw.refresh_touch_anim_overlays(&dev_path, "dev-plus", DeviceKind::StreamDeckPlus, &prof);
+        {
+            let lock = hw.live_backdrops.lock().unwrap();
+            let st = &lock.get(&dev_path).unwrap().touch_anim;
+            assert!(st.is_strip_mode);
+            assert_eq!(st.strip_action_uuid.as_deref(), Some(strip_uuid.as_str()));
+        }
     }
 }

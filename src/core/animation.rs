@@ -53,34 +53,52 @@ pub fn encode_hardware_image(img: &RgbImage, format: KeyImageFormat, jpeg_qualit
     out
 }
 
-/// Alpha-composites an RGBA image over opaque black for hardware LCD/OLED encoding so transparent
-/// animated WebP/APNG/GIF stickers never show white fringe artifacts.
-fn rgba_over_black_to_rgb8(img: &RgbaImage) -> RgbImage {
+/// Alpha-composites an RGBA image over an opaque background RGB color for hardware LCD/OLED
+/// encoding so transparent animated WebP/APNG/GIF stickers never show white fringe artifacts.
+fn rgba_over_bg_to_rgb8(img: &RgbaImage, bg: [u8; 3]) -> RgbImage {
     let (w, h) = img.dimensions();
     let src = img.as_raw();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    let bg_r = bg[0] as u32;
+    let bg_g = bg[1] as u32;
+    let bg_b = bg[2] as u32;
     for px in src.chunks_exact(4) {
-        let a = px[3] as u16;
+        let a = px[3] as u32;
         if a == 255 {
             rgb.push(px[0]);
             rgb.push(px[1]);
             rgb.push(px[2]);
         } else if a == 0 {
-            rgb.push(0);
-            rgb.push(0);
-            rgb.push(0);
+            rgb.push(bg[0]);
+            rgb.push(bg[1]);
+            rgb.push(bg[2]);
         } else {
-            rgb.push(((px[0] as u16 * a) / 255) as u8);
-            rgb.push(((px[1] as u16 * a) / 255) as u8);
-            rgb.push(((px[2] as u16 * a) / 255) as u8);
+            let inv = 255 - a;
+            rgb.push(((px[0] as u32 * a + bg_r * inv + 127) / 255) as u8);
+            rgb.push(((px[1] as u32 * a + bg_g * inv + 127) / 255) as u8);
+            rgb.push(((px[2] as u32 * a + bg_b * inv + 127) / 255) as u8);
         }
     }
     RgbImage::from_raw(w, h, rgb).unwrap_or_else(|| RgbImage::new(w, h))
 }
 
+/// Alpha-composites an RGBA image over opaque black for hardware LCD/OLED encoding so transparent
+/// animated WebP/APNG/GIF stickers never show white fringe artifacts.
+fn rgba_over_black_to_rgb8(img: &RgbaImage) -> RgbImage {
+    rgba_over_bg_to_rgb8(img, [0, 0, 0])
+}
+
 #[derive(Debug, Clone)]
 pub struct GifAnimation {
     pub frames: Vec<(Vec<u8>, u32)>, // (encoded_bytes, delay_ms)
+}
+
+/// Decoded animated wallpaper frames sized to the device's logical touchscreen dimensions
+/// (`800x100` on Stream Deck +, `1200x100` on Stream Deck + XL), ready for live per-frame
+/// compositing underneath panoramic Touch Strip actions (e.g., TouchPulse) and per-dial cards.
+#[derive(Debug, Clone)]
+pub struct TouchscreenRgbAnimation {
+    pub frames: Vec<(RgbImage, u32)>, // (logical unrotated RGB image, delay_ms)
 }
 
 const MAX_ANIM_FRAMES: usize = 240;
@@ -231,21 +249,43 @@ impl GifAnimation {
         Some(Self { frames })
     }
 
+    #[allow(dead_code)]
     pub fn load_touchscreen_gif(path: &str, kind: DeviceKind) -> Option<Self> {
+        let rgb_anim = Self::load_touchscreen_rgb_frames(path, kind, None)?;
+        let rot_ccw = kind.touchscreen_rotation_ccw();
+        let frames = rgb_anim
+            .frames
+            .into_iter()
+            .map(|(rgb, delay_ms)| {
+                let transformed = apply_hardware_transform(rgb, rot_ccw, false, false);
+                let encoded = encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 92);
+                (encoded, delay_ms)
+            })
+            .collect();
+
+        Some(Self { frames })
+    }
+
+    /// Loads an animated GIF/WebP/APNG Touch Strip wallpaper as resized logical RGB frames
+    /// (pre-composited over optional `strip_bg` color) so the hardware animation loop can
+    /// live-composite panoramic Touch Strip actions (e.g., TouchPulse) or per-dial overlays on top.
+    pub fn load_touchscreen_rgb_frames(
+        path: &str,
+        kind: DeviceKind,
+        strip_bg: Option<[u8; 3]>,
+    ) -> Option<TouchscreenRgbAnimation> {
         let (w, h) = kind.touchscreen_size()?;
         let raw_frames = decode_animated_frames(path, 20)?;
+        let bg = strip_bg.unwrap_or([0, 0, 0]);
 
-        let rot_ccw = kind.touchscreen_rotation_ccw();
         let mut frames = Vec::with_capacity(raw_frames.len());
         for (rgba, delay_ms) in raw_frames {
             let resized = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
-            let rgb = rgba_over_black_to_rgb8(&resized);
-            let transformed = apply_hardware_transform(rgb, rot_ccw, false, false);
-            let encoded = encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 92);
-            frames.push((encoded, delay_ms));
+            let rgb = rgba_over_bg_to_rgb8(&resized, bg);
+            frames.push((rgb, delay_ms));
         }
 
-        Some(Self { frames })
+        Some(TouchscreenRgbAnimation { frames })
     }
 }
 
@@ -1467,6 +1507,29 @@ mod tests {
         // Center pixel should be red icon pixel
         let center = ((10 * 20 + 10) * 4) as usize;
         assert_eq!(&media_rgba[center..center + 4], &[255, 0, 0, 255]);
+
+        // 6. load_touchscreen_rgb_frames decodes animated strip wallpapers to logical RGB frames
+        //    for both Stream Deck + (800x100) and Stream Deck + XL (1200x100)
+        let rgb_plus = GifAnimation::load_touchscreen_rgb_frames(
+            &apng_str,
+            DeviceKind::StreamDeckPlus,
+            Some([10, 20, 30]),
+        )
+        .expect("load SD+ rgb frames");
+        assert_eq!(rgb_plus.frames.len(), 2);
+        assert_eq!(rgb_plus.frames[0].0.dimensions(), (800, 100));
+        assert_eq!(rgb_plus.frames[0].0.get_pixel(10, 10).0, [255, 0, 0]);
+        assert_eq!(rgb_plus.frames[1].0.get_pixel(10, 10).0, [0, 0, 255]);
+        assert_eq!(rgb_plus.frames[0].1, 80);
+
+        let rgb_xl = GifAnimation::load_touchscreen_rgb_frames(
+            &apng_str,
+            DeviceKind::StreamDeckPlusXL,
+            None,
+        )
+        .expect("load SD+ XL rgb frames");
+        assert_eq!(rgb_xl.frames.len(), 2);
+        assert_eq!(rgb_xl.frames[0].0.dimensions(), (1200, 100));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

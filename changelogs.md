@@ -1,5 +1,14 @@
 # Changelogs
 
+## 0.2.0
+- Added **Hardware Live Compositing for Animated Touch Strip Wallpapers** (GIF, WebP, and APNG) on **Stream Deck +** (`800×100`) and **Stream Deck + XL** (`1200×100`):
+  - Animated wallpapers now continue playing smoothly underneath panoramic **Touch Strip Actions** (such as **TouchPulse** live RGBA overlays and native Cairo strip renderers) as well as **Per-Dial Actions** (live `SetFrame` dial cards with persistent labels, native Cairo dials, and static dial icons/labels).
+  - Replaced conflicting direct USB writes during live updates with a race-free per-`(frame, overlay_rev)` compositing and JPEG cache inside the touchscreen animation worker.
+- Refined the **Ballista Store Plugin Detail Page** and **My Plugins** tab:
+  - Combined the separate `Installed` status pill and red `Uninstall` button into a single unified dropdown control: green **`✓ Installed | ▾`** (`gtk::MenuButton`) when up-to-date, and amber **`Update vX.Y.Z | ▾`** (`adw::SplitButton`) when an update is available—exposing **`Uninstall`** inside the dropdown menu and restoring to green **`✓ Installed | ▾`** once updated.
+  - Removed the redundant short description tagline beneath the plugin title on the Detail page (preserving it for Store browse cards and as a fallback when a full description is empty).
+- Added an **Uninstall Configuration Confirmation Dialog** (`adw::AlertDialog`): uninstalling any plugin now prompts whether to **Keep Configuration** (preserving saved settings for future reinstalls) or **Delete Configuration** (permanently purging native `plugin_data`, StreamController `settings/plugins` including folder-name aliases, and runtime cache directories).
+
 ## 0.1.20
 - Added an Elgato-style **Page Right-Click Context Menu** on every page chip (`1`, `2`, `3`, …) across both top-level pages and multi-page folders:
   - **Duplicate**: deep-clones the page (keys, dials, Touch Strip action/swipe mode, Multi-Action step IDs, and nested folder trees with fresh UUIDs) immediately after the selected page (up to 10 pages).
