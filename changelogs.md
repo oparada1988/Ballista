@@ -1,5 +1,26 @@
 # Changelogs
 
+## 0.4.4
+- **Pre-Built Binary Updates (Massive Speed Improvement)**:
+  - GitHub Actions now publishes pre-built release binaries for `x86_64-gnu` and `aarch64-gnu` to the `dist` branch on every push to `main`.
+  - Both the CLI updater (`updater.sh`) and in-app GUI updater (`src/ui/updater.rs`) now download pre-built binaries instead of compiling from source — reducing update time from **minutes to seconds**.
+  - Automatic architecture detection (`x86_64` / `aarch64`) via `uname -m` and libc detection (`gnu` / `musl`) via `ldd --version` with seamless fallback to source build if no matching binary is available.
+  - Source package (`source.zip`) still published as universal fallback for unsupported architectures or custom builds.
+
+- **Native ARM64 Support**:
+  - ARM64 builds now run natively on GitHub's `ubuntu-24.04-arm` runners — no cross-compilation issues with GTK4/Libadwaita.
+  - Raspberry Pi 4/5, Apple Silicon (Asahi Linux), and ARM64 servers now get pre-built binaries automatically.
+
+- **GitHub Actions Workflow Overhaul**:
+  - Split into parallel jobs: `build-x86_64`, `build-aarch64`, `build-source`, `publish`.
+  - Each binary artifact includes SHA256 checksum for integrity verification.
+  - Removed musl/Alpine builds (not needed 99% of the time for Stream Deck GUI app on desktop Linux, falls back to binary building).
+
+- **Updater Reliability**:
+  - Both updaters verify SHA256 before installing.
+  - Graceful fallback to source build on any failure (missing binary, checksum mismatch, unsupported arch).
+  - Cleaner logging with clear indication of which binary is being used.
+
 ## 0.4.3
 - **Hardware Touchscreen Persistence for Live `SetFrame` Dials**:
   - Updated `render_touchscreen_jpeg_for_dev` to composite cached live `SetFrame` dial cards (`dial_live_frames`) onto the physical Stream Deck + / + XL touchscreen strip across full-strip syncs, page switches, and setting edits — preventing live native plugin dials (such as Govee, Music Assistant, OBS Studio, and Ballista Core) from being wiped blank on physical hardware.

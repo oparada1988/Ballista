@@ -2,10 +2,8 @@
 # ==============================================================================
 # Ballista CLI Self-Updater (Standalone Fallback)
 #
-# Checks GitHub for a newer version, verifies source.zip via SHA256, builds in
-# an isolated cache directory (~/.cache/ballista/updater-src) so user plugins,
-# profiles, settings, and venv in ~/.local/share/ballista are never touched,
-# runs install.sh without sudo prompts, and restarts Ballista cleanly.
+# Checks GitHub for a newer version, downloads pre-built binary (with source.zip
+# fallback), verifies via SHA256, installs atomically, and restarts Ballista.
 #
 # Usage:
 #   ./updater.sh           # normal automatic check
@@ -51,8 +49,10 @@ done
 
 info() { echo "[Ballista Updater] $*"; }
 err()  { echo "[Ballista Updater] $*" >&2; }
+warn() { echo "[Ballista Updater] WARNING: $*" >&2; }
 
 REMOTE_VERSION_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/main/version"
+# Source fallback URLs
 SOURCE_ZIP_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip"
 SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip.sha256"
 
@@ -89,7 +89,87 @@ fi
 
 info "Update available: ${LOCAL_VERSION:-<none>} -> $REMOTE_VERSION"
 
+# Detect architecture and libc to select appropriate pre-built binary
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64)
+        RUST_ARCH="x86_64"
+        ;;
+    aarch64|arm64)
+        RUST_ARCH="aarch64"
+        ;;
+    *)
+        warn "Unsupported architecture: $ARCH. Will build from source."
+        RUST_ARCH=""
+        ;;
+esac
+
+# Detect libc (glibc vs musl) - relevant for both x86_64 and aarch64
+LIBC="gnu"
+if [[ -n "$RUST_ARCH" ]]; then
+    # Check if we're on a musl-based system (Alpine, etc.)
+    if ldd --version 2>&1 | grep -q musl; then
+        LIBC="musl"
+    fi
+fi
+
+# Construct short target name for binary artifacts (e.g., x86_64-gnu, aarch64-gnu, x86_64-musl, aarch64-musl)
+if [[ -n "$RUST_ARCH" ]]; then
+    RUST_TARGET="${RUST_ARCH}-${LIBC}"
+else
+    RUST_TARGET=""
+fi
+
+info "Detected target: $RUST_TARGET"
+
 TMP_DIR="$(mktemp -d)"
+BINARY_PATH="$TMP_DIR/ballista-${RUST_TARGET}.tar.gz"
+BINARY_EXTRACT_DIR="$TMP_DIR/binary-extract"
+BINARY_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz"
+BINARY_SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz.sha256"
+
+# Try downloading pre-built binary first (if we have a supported target)
+BINARY_SUCCESS=false
+if [[ -n "$RUST_TARGET" ]]; then
+    info "Attempting to download pre-built binary for $RUST_TARGET..."
+    if curl -sSL --fail --max-time 120 -H "User-Agent: Ballista-Updater" -o "$BINARY_PATH" "$BINARY_URL" 2>/dev/null && [[ -s "$BINARY_PATH" ]]; then
+        info "Pre-built binary downloaded. Verifying SHA256..."
+        REMOTE_BIN_SHA="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$BINARY_SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+        if [[ -n "$REMOTE_BIN_SHA" ]]; then
+            LOCAL_BIN_SHA="$(sha256sum "$BINARY_PATH" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+            if [[ "$LOCAL_BIN_SHA" == "$REMOTE_BIN_SHA" ]]; then
+                info "Pre-built binary SHA256 verified. Installing..."
+                mkdir -p "$BINARY_EXTRACT_DIR"
+                tar -xzf "$BINARY_PATH" -C "$BINARY_EXTRACT_DIR"
+                if [[ -f "$BINARY_EXTRACT_DIR/ballista" ]]; then
+                    chmod +x "$BINARY_EXTRACT_DIR/ballista"
+                    chmod +x "$SCRIPT_DIR/install.sh"
+                    # Use --skip-build since we have the pre-built binary
+                    "$SCRIPT_DIR/install.sh" --skip-deps --skip-udev --skip-boot-splash --skip-build
+                    info "Update complete (Ballista $REMOTE_VERSION) using pre-built binary for $RUST_TARGET."
+                    exit 0
+                else
+                    warn "Pre-built binary archive missing ballista executable. Falling back to source build."
+                fi
+            else
+                warn "Pre-built binary SHA256 mismatch (expected $REMOTE_BIN_SHA, got $LOCAL_BIN_SHA). Falling back to source build."
+            fi
+        else
+            warn "Could not fetch pre-built binary SHA256 for $RUST_TARGET. Falling back to source build."
+        fi
+    else
+        info "Pre-built binary for $RUST_TARGET not available on server. Falling back to source build."
+    fi
+else
+    info "No pre-built binary available for this architecture ($ARCH). Falling back to source build."
+fi
+
+# --- Fallback: Source build (original behavior) ---
+info "Falling back to source build..."
+
+# --- Fallback: Source build (original behavior) ---
+info "Falling back to source build..."
+
 ZIP_PATH="$TMP_DIR/source.zip"
 EXTRACT_DIR="$TMP_DIR/extract"
 
@@ -139,9 +219,9 @@ fi
 # Ensure cargo is discoverable even under minimal systemd/desktop PATH
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-info "Building and installing Ballista $REMOTE_VERSION..."
+info "Building and installing Ballista $REMOTE_VERSION from source..."
 chmod +x "$BUILD_DIR/install.sh"
 (cd "$BUILD_DIR" && ./install.sh --skip-deps --skip-udev --skip-boot-splash)
 
-info "Update complete (Ballista $REMOTE_VERSION)."
+info "Update complete (Ballista $REMOTE_VERSION) from source."
 exit 0

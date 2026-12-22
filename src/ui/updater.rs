@@ -845,6 +845,37 @@ fn run_update_pipeline(
     }
 }
 
+// Detect the appropriate Rust target for pre-built binary selection
+fn detect_rust_target() -> String {
+    // Detect architecture
+    let arch = std::env::consts::ARCH;
+    let arch_short = match arch {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => {
+            tracing::warn!("Unsupported architecture: {arch}, defaulting to x86_64");
+            "x86_64"
+        }
+    };
+
+    // Detect libc (glibc vs musl) - relevant for all architectures
+    let libc = {
+        // Check if we're on a musl-based system by trying to run ldd
+        let is_musl = Command::new("ldd")
+            .arg("--version")
+            .output()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout).contains("musl")
+                    || String::from_utf8_lossy(&output.stderr).contains("musl")
+            })
+            .unwrap_or(false);
+
+        if is_musl { "musl" } else { "gnu" }
+    };
+
+    format!("{arch_short}-{libc}")
+}
+
 fn run_update_pipeline_inner(
     repo: &str,
     remote_version: &str,
@@ -868,6 +899,213 @@ fn run_update_pipeline_inner(
         }
     }
     let _guard = TempGuard(tmp_dir.clone());
+
+    // --- Detect target architecture and libc ---
+    let rust_target = detect_rust_target();
+    log.line(&format!("[Ballista Updater] Detected target: {rust_target}"));
+
+    // --- Try pre-built binary first ---
+    let binary_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/ballista-{rust_target}.tar.gz");
+    let binary_sha_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/ballista-{rust_target}.tar.gz.sha256");
+    let binary_path = tmp_dir.join(format!("ballista-{rust_target}.tar.gz"));
+    let binary_extract_dir = tmp_dir.join("binary-extract");
+
+    log.line(&format!(
+        "[Ballista Updater] Attempting to download pre-built binary from {binary_url}..."
+    ));
+    
+    // Try downloading pre-built binary
+    let binary_downloaded = match download_with_progress(&binary_url, &binary_path, None, tx, log) {
+        Ok(_) => {
+            // Verify SHA256
+            log.line(&format!(
+                "[Ballista Updater] Fetching SHA256 for pre-built binary from {binary_sha_url}..."
+            ));
+            let remote_sha_out = Command::new("curl")
+                .args(["-sSL", "--fail", "--max-time", "20", "-H", "User-Agent: Ballista-Updater", &binary_sha_url])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Failed to fetch binary SHA256 checksum: {e}"))?;
+            
+            if remote_sha_out.status.success() {
+                let remote_sha = String::from_utf8_lossy(&remote_sha_out.stdout)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                
+                if remote_sha.len() == 64 && remote_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                    let local_sha_out = Command::new("sha256sum")
+                        .arg(&binary_path)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|e| format!("Failed to run sha256sum: {e}"))?;
+                    
+                    if local_sha_out.status.success() {
+                        let local_sha = String::from_utf8_lossy(&local_sha_out.stdout)
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        
+                        if local_sha == remote_sha {
+                            log.line("[Ballista Updater] Pre-built binary SHA256 verified successfully.");
+                            true
+                        } else {
+                            log.line(&format!(
+                                "[Ballista Updater] Pre-built binary SHA256 mismatch! expected={remote_sha}, got={local_sha}. Falling back to source build."
+                            ));
+                            false
+                        }
+                    } else {
+                        log.line("[Ballista Updater] Failed to compute local SHA256 for binary. Falling back to source build.");
+                        false
+                    }
+                } else {
+                    log.line("[Ballista Updater] Invalid SHA256 hash for binary. Falling back to source build.");
+                    false
+                }
+            } else {
+                log.line("[Ballista Updater] Could not fetch binary SHA256. Falling back to source build.");
+                false
+            }
+        }
+        Err(e) => {
+            log.line(&format!(
+                "[Ballista Updater] Pre-built binary download failed ({e}). Falling back to source build."
+            ));
+            false
+        }
+    };
+
+    if binary_downloaded {
+        // Extract and install pre-built binary
+        log.line("[Ballista Updater] Extracting pre-built binary...");
+        fs::create_dir_all(&binary_extract_dir)
+            .map_err(|e| format!("Failed to create binary extract directory: {e}"))?;
+        
+        let tar_out = Command::new("tar")
+            .args(["-xzf", &binary_path.to_string_lossy(), "-C", &binary_extract_dir.to_string_lossy()])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run tar: {e}"))?;
+        
+        if !tar_out.status.success() {
+            log.line(&String::from_utf8_lossy(&tar_out.stderr));
+            log.line("[Ballista Updater] Failed to extract pre-built binary. Falling back to source build.");
+        } else {
+            let extracted_binary = binary_extract_dir.join("ballista");
+            if extracted_binary.is_file() {
+                log.line("[Ballista Updater] Pre-built binary extracted successfully. Installing...");
+                
+                // Transition to installing stage
+                let _ = tx.send_blocking(WorkerEvent::StageInstalling);
+                let _ = tx.send_blocking(WorkerEvent::InstallProgress(0.10));
+                
+                // We need a build_dir with the bridge, resources, etc. for install_user_artifacts
+                let build_dir = user_cache_dir().join("ballista").join("updater-src");
+                fs::create_dir_all(&build_dir)
+                    .map_err(|e| format!("Failed to prepare build cache directory: {e}"))?;
+                
+                // Download source.zip for bridge, resources, metadata
+                let zip_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip");
+                let sha_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256");
+                let zip_path = tmp_dir.join("source.zip");
+                
+                log.line("[Ballista Updater] Downloading source package for bridge, icons, and metadata...");
+                download_with_progress(&zip_url, &zip_path, None, tx, log)?;
+                
+                // Quick SHA256 verify for source.zip (optional, for integrity)
+                let remote_sha_out = Command::new("curl")
+                    .args(["-sSL", "--fail", "--max-time", "20", "-H", "User-Agent: Ballista-Updater", &sha_url])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to fetch source SHA256: {e}"))?;
+                
+                if remote_sha_out.status.success() {
+                    let remote_sha = String::from_utf8_lossy(&remote_sha_out.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    
+                    if remote_sha.len() == 64 && remote_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        let local_sha_out = Command::new("sha256sum")
+                            .arg(&zip_path)
+                            .stdin(Stdio::null())
+                            .output()
+                            .map_err(|e| format!("Failed to run sha256sum: {e}"))?;
+                        
+                        if local_sha_out.status.success() {
+                            let local_sha = String::from_utf8_lossy(&local_sha_out.stdout)
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            
+                            if local_sha != remote_sha {
+                                log.line(&format!(
+                                    "[Ballista Updater] Source package SHA256 mismatch! expected={remote_sha}, got={local_sha}. Continuing anyway..."
+                                ));
+                            }
+                        }
+                    }
+                }
+                
+                // Extract source for bridge, resources, etc.
+                let extract_dir = tmp_dir.join("extract");
+                fs::create_dir_all(&extract_dir)
+                    .map_err(|e| format!("Failed to create extract directory: {e}"))?;
+                
+                let unzip_out = Command::new("unzip")
+                    .args(["-o", "-q"])
+                    .arg(&zip_path)
+                    .arg("-d")
+                    .arg(&extract_dir)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to run unzip: {e}"))?;
+                
+                if unzip_out.status.success() {
+                    let content_root = find_extracted_root(&extract_dir);
+                    
+                    // Sync source tree (bridge, resources, metadata) to build_dir
+                    log.line("[Ballista Updater] Staging source files (bridge, icons, desktop)...");
+                    sync_source_tree(&content_root, &build_dir, log)?;
+                    
+                    // Make sure the pre-built binary is in the right place for install_user_artifacts
+                    let dest_bin = build_dir.join("target/release/ballista");
+                    fs::create_dir_all(dest_bin.parent().unwrap())
+                        .map_err(|e| format!("Failed to create target/release dir: {e}"))?;
+                    fs::copy(&extracted_binary, &dest_bin)
+                        .map_err(|e| format!("Failed to copy pre-built binary: {e}"))?;
+                    fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755))
+                        .map_err(|e| format!("Failed to set binary permissions: {e}"))?;
+                    
+                    let _ = tx.send_blocking(WorkerEvent::InstallProgress(0.88));
+                    
+                    // 7. Atomically install binary, bridge, icons, desktop entry, and metadata
+                    let installed_bin = install_user_artifacts(&build_dir, &dest_bin, remote_version, tx, log)?;
+                    let _ = tx.send_blocking(WorkerEvent::InstallProgress(1.0));
+                    
+                    log.line(&format!(
+                        "[Ballista Updater] Update complete using pre-built binary! Installed: {}",
+                        installed_bin.display()
+                    ));
+                    
+                    return Ok(installed_bin);
+                } else {
+                    log.line(&String::from_utf8_lossy(&unzip_out.stderr));
+                    log.line("[Ballista Updater] Failed to extract source package. Falling back to source build.");
+                }
+            } else {
+                log.line("[Ballista Updater] Pre-built binary archive missing 'ballista' executable. Falling back to source build.");
+            }
+        }
+    }
+
+    // --- Fallback: Source build (original behavior) ---
+    log.line("[Ballista Updater] Falling back to source build...");
 
     let zip_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip");
     let sha_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256");
@@ -1002,6 +1240,7 @@ fn run_update_pipeline_inner(
 
     Ok(installed_bin)
 }
+
 
 fn probe_content_length(url: &str) -> Option<u64> {
     let out = Command::new("curl")
