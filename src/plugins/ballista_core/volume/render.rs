@@ -32,6 +32,8 @@ impl DialStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyMode {
     MuteToggle,
+    VolumeUp,
+    VolumeDown,
     SetVolume,
     SwitchDevice,
 }
@@ -39,6 +41,8 @@ pub enum KeyMode {
 impl KeyMode {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "volume_up" | "vol_up" | "up" => Self::VolumeUp,
+            "volume_down" | "vol_down" | "down" => Self::VolumeDown,
             "set_volume" | "preset" => Self::SetVolume,
             "switch_device" | "switch" => Self::SwitchDevice,
             // Legacy `"slider"` / `"volume_slider"` profiles transparently normalize to
@@ -50,6 +54,8 @@ impl KeyMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MuteToggle => "mute",
+            Self::VolumeUp => "volume_up",
+            Self::VolumeDown => "volume_down",
             Self::SetVolume => "set_volume",
             Self::SwitchDevice => "switch_device",
         }
@@ -58,16 +64,58 @@ impl KeyMode {
     pub fn index(self) -> usize {
         match self {
             Self::MuteToggle => 0,
-            Self::SetVolume => 1,
-            Self::SwitchDevice => 2,
+            Self::VolumeUp => 1,
+            Self::VolumeDown => 2,
+            Self::SetVolume => 3,
+            Self::SwitchDevice => 4,
         }
     }
 
     pub fn from_index(i: usize) -> Self {
         match i {
-            1 => Self::SetVolume,
-            2 => Self::SwitchDevice,
+            1 => Self::VolumeUp,
+            2 => Self::VolumeDown,
+            3 => Self::SetVolume,
+            4 => Self::SwitchDevice,
             _ => Self::MuteToggle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGaugeStyle {
+    Standard,
+    LargeRadial,
+}
+
+impl KeyGaugeStyle {
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("large_radial") || s.eq_ignore_ascii_case("radial") {
+            Self::LargeRadial
+        } else {
+            Self::Standard
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LargeRadial => "large_radial",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Standard => 0,
+            Self::LargeRadial => 1,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        if i == 1 {
+            Self::LargeRadial
+        } else {
+            Self::Standard
         }
     }
 }
@@ -94,6 +142,7 @@ pub struct DialVisualParams<'a> {
     pub dual_enabled: bool,
     pub active_slot: u8, // 1 or 2
     pub flash_text: Option<&'a str>,
+    pub bg_opacity: u8,  // 0..=100 (0 = fully transparent over touchstrip wallpaper)
 }
 
 pub struct VerticalSliderVisualParams<'a> {
@@ -108,10 +157,12 @@ pub struct VerticalSliderVisualParams<'a> {
     pub peak_hold: f32,
     pub slider_color_hex: &'a str,
     pub show_label: bool,
+    pub bg_opacity: u8, // 0..=100 (default 0 = fully transparent)
 }
 
 pub struct StandaloneKeyVisualParams<'a> {
     pub key_mode: KeyMode,
+    pub key_style: KeyGaugeStyle,
     pub target_kind: TargetKind,
     pub title: &'a str,
     pub node_name: &'a str,
@@ -119,6 +170,7 @@ pub struct StandaloneKeyVisualParams<'a> {
     pub desktop_icon_name: Option<&'a str>,
     pub volume_pct: i32,
     pub preset_pct: i32,
+    pub step_pct: i32,
     pub max_pct: i32,
     pub muted: bool,
     pub use_db: bool,
@@ -127,6 +179,9 @@ pub struct StandaloneKeyVisualParams<'a> {
     pub slider_color_hex: &'a str,
     pub dual_enabled: bool,
     pub active_slot: u8,
+    pub show_device_name: bool,
+    pub show_volume_label: bool,
+    pub bg_opacity: u8, // 0..=100 (default 0 = fully transparent)
 }
 
 #[derive(Clone)]
@@ -673,16 +728,18 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         custom_rgb
     };
 
-    // 1. Midnight outer background + rounded card
-    cr.set_source_rgb(17.0 / 255.0, 17.0 / 255.0, 20.0 / 255.0);
-    let _ = cr.paint();
+    let bg_alpha = (p.bg_opacity.min(100) as f64) / 100.0;
+    let use_text_shadow = bg_alpha < 0.72;
 
+    // 1. Rounded card container (outer margin strictly transparent so touchstrip wallpapers shine through)
     let pad = 1.5 * s;
     let cw = w - pad * 2.0;
     let ch = h - pad * 2.0;
-    rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
-    cr.set_source_rgb(29.0 / 255.0, 29.0 / 255.0, 36.0 / 255.0);
-    let _ = cr.fill();
+    if bg_alpha > 0.005 {
+        rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
+        cr.set_source_rgba(29.0 / 255.0, 29.0 / 255.0, 36.0 / 255.0, bg_alpha);
+        let _ = cr.fill();
+    }
 
     if p.muted {
         rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
@@ -690,15 +747,17 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         let _ = cr.fill();
     }
 
-    rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
-    if p.muted {
-        cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.92);
-        cr.set_line_width(1.8 * s);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-        cr.set_line_width(1.2 * s);
+    if p.muted || bg_alpha > 0.005 {
+        rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
+        if p.muted {
+            cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.92);
+            cr.set_line_width(1.8 * s);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 * bg_alpha);
+            cr.set_line_width(1.2 * s);
+        }
+        let _ = cr.stroke();
     }
-    let _ = cr.stroke();
 
     // 2. Curved 9-tick radial scale + recessed arc track (210° -> 330°)
     let cx = 70.0 * s;
@@ -724,8 +783,8 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         let _ = cr.stroke();
     }
 
-    // Recessed track
-    cr.set_source_rgb(18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0);
+    // Recessed track (keeps subtle dark contrast when card is transparent over wallpapers)
+    cr.set_source_rgba(18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.45 + 0.55 * bg_alpha);
     cr.set_line_width(arc_w);
     cr.new_path();
     cr.arc(cx, cy, r_arc, 210.0f64.to_radians(), 330.0f64.to_radians());
@@ -779,6 +838,19 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
 
     let text_x = 41.0 * s;
     let max_title_w = (right_bound - text_x).max(36.0 * s);
+    if use_text_shadow {
+        draw_fitted_text(
+            cr,
+            p.title,
+            text_x,
+            8.5 * s,
+            13.0 * s,
+            max_title_w,
+            true,
+            pango::Alignment::Left,
+            (0.0, 0.0, 0.0, 0.72),
+        );
+    }
     draw_fitted_text(
         cr,
         p.title,
@@ -794,9 +866,24 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
     if !sub.is_empty() {
         let sub_rgba = if p.flash_text.is_some() {
             (74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0, 1.0)
+        } else if use_text_shadow {
+            (212.0 / 255.0, 216.0 / 255.0, 226.0 / 255.0, 0.95)
         } else {
             (161.0 / 255.0, 161.0 / 255.0, 170.0 / 255.0, 1.0)
         };
+        if use_text_shadow {
+            draw_fitted_text(
+                cr,
+                sub,
+                text_x,
+                24.5 * s,
+                10.0 * s,
+                max_title_w,
+                p.flash_text.is_some(),
+                pango::Alignment::Left,
+                (0.0, 0.0, 0.0, 0.72),
+            );
+        }
         draw_fitted_text(
             cr,
             sub,
@@ -810,24 +897,32 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         );
     }
 
-    // 5. Inner knob core (Midnight Studio Slate semicircle)
-    cr.new_path();
-    cr.arc(cx, cy, r_outer, PI, 2.0 * PI);
-    cr.close_path();
-    cr.set_source_rgb(22.0 / 255.0, 22.0 / 255.0, 28.0 / 255.0);
-    let _ = cr.fill();
+    // 5. Inner knob core (scales cleanly with bg_opacity so 0% lets touchstrip wallpapers shine through)
+    if bg_alpha > 0.005 {
+        cr.new_path();
+        cr.arc(cx, cy, r_outer, PI, 2.0 * PI);
+        cr.close_path();
+        cr.set_source_rgba(22.0 / 255.0, 22.0 / 255.0, 28.0 / 255.0, bg_alpha);
+        let _ = cr.fill();
 
-    cr.new_path();
-    cr.arc(cx, cy, r_inner, PI, 2.0 * PI);
-    cr.close_path();
-    cr.set_source_rgb(36.0 / 255.0, 37.0 / 255.0, 46.0 / 255.0);
-    let _ = cr.fill();
+        cr.new_path();
+        cr.arc(cx, cy, r_inner, PI, 2.0 * PI);
+        cr.close_path();
+        cr.set_source_rgba(36.0 / 255.0, 37.0 / 255.0, 46.0 / 255.0, bg_alpha);
+        let _ = cr.fill();
 
-    cr.new_path();
-    cr.arc(cx, cy, r_inner, PI, 2.0 * PI);
-    cr.set_source_rgb(62.0 / 255.0, 65.0 / 255.0, 80.0 / 255.0);
-    cr.set_line_width(1.3 * s);
-    let _ = cr.stroke();
+        cr.new_path();
+        cr.arc(cx, cy, r_inner, PI, 2.0 * PI);
+        cr.set_source_rgba(62.0 / 255.0, 65.0 / 255.0, 80.0 / 255.0, bg_alpha);
+        cr.set_line_width(1.3 * s);
+        let _ = cr.stroke();
+    } else {
+        cr.new_path();
+        cr.arc(cx, cy, r_inner, PI, 2.0 * PI);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
+        cr.set_line_width(1.2 * s);
+        let _ = cr.stroke();
+    }
 
     // 6. Active curved arc (Live VU: 2.0s white peek or VU gradient; Static: custom Slider Color)
     let vol_frac = (p.volume_pct.clamp(0, p.max_pct) as f64) / max_f;
@@ -934,6 +1029,19 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         (1.0, 1.0, 1.0, 1.0)
     };
     let v_sz = if p.use_db && !p.muted { 13.5 * s } else { 18.0 * s };
+    if use_text_shadow {
+        draw_fitted_text(
+            cr,
+            &vol_text,
+            128.0 * s,
+            67.2 * s,
+            v_sz,
+            66.0 * s,
+            true,
+            pango::Alignment::Center,
+            (0.0, 0.0, 0.0, 0.78),
+        );
+    }
     draw_fitted_text(
         cr,
         &vol_text,
@@ -955,17 +1063,18 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
     } else {
         custom_rgb
     };
+    let bg_alpha = (p.bg_opacity.min(100) as f64) / 100.0;
+    let use_text_shadow = bg_alpha < 0.72;
 
-    // 1. Card container
-    cr.set_source_rgb(17.0 / 255.0, 17.0 / 255.0, 20.0 / 255.0);
-    let _ = cr.paint();
-
+    // 1. Card container (strictly transparent outer margin; card fill scales with bg_opacity)
     let pad = 1.5 * s;
     let cw = w - pad * 2.0;
     let ch = h - pad * 2.0;
-    rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
-    cr.set_source_rgb(29.0 / 255.0, 29.0 / 255.0, 36.0 / 255.0);
-    let _ = cr.fill();
+    if bg_alpha > 0.005 {
+        rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
+        cr.set_source_rgba(29.0 / 255.0, 29.0 / 255.0, 36.0 / 255.0, bg_alpha);
+        let _ = cr.fill();
+    }
 
     if p.muted {
         rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
@@ -973,15 +1082,17 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
         let _ = cr.fill();
     }
 
-    rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
-    if p.muted {
-        cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.92);
-        cr.set_line_width(1.8 * s);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-        cr.set_line_width(1.2 * s);
+    if p.muted || bg_alpha > 0.005 {
+        rounded_rect_path(cr, pad, pad, cw, ch, 10.0 * s);
+        if p.muted {
+            cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.92);
+            cr.set_line_width(1.8 * s);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 * bg_alpha);
+            cr.set_line_width(1.2 * s);
+        }
+        let _ = cr.stroke();
     }
-    let _ = cr.stroke();
 
     // 2. Top-right pill
     let right_edge = w - 10.0 * s;
@@ -1020,6 +1131,19 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
 
     let text_x = 46.0 * s;
     let max_title_w = (right_bound - text_x).max(36.0 * s);
+    if use_text_shadow {
+        draw_fitted_text(
+            cr,
+            p.title,
+            text_x,
+            13.2 * s,
+            13.5 * s,
+            max_title_w,
+            true,
+            pango::Alignment::Left,
+            (0.0, 0.0, 0.0, 0.72),
+        );
+    }
     draw_fitted_text(
         cr,
         p.title,
@@ -1035,9 +1159,24 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
     if !sub.is_empty() {
         let sub_rgba = if p.flash_text.is_some() {
             (74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0, 1.0)
+        } else if use_text_shadow {
+            (212.0 / 255.0, 216.0 / 255.0, 226.0 / 255.0, 0.95)
         } else {
             (161.0 / 255.0, 161.0 / 255.0, 170.0 / 255.0, 1.0)
         };
+        if use_text_shadow {
+            draw_fitted_text(
+                cr,
+                sub,
+                text_x,
+                30.2 * s,
+                10.5 * s,
+                max_title_w,
+                p.flash_text.is_some(),
+                pango::Alignment::Left,
+                (0.0, 0.0, 0.0, 0.72),
+            );
+        }
         draw_fitted_text(
             cr,
             sub,
@@ -1072,6 +1211,19 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
     } else {
         (235.0 / 255.0, 238.0 / 255.0, 245.0 / 255.0, 1.0)
     };
+    if use_text_shadow {
+        draw_fitted_text(
+            cr,
+            &vol_text,
+            readout_x,
+            slider_y - vol_font_sz * 0.62 + 1.1 * s,
+            vol_font_sz,
+            readout_w + 2.0 * s,
+            true,
+            pango::Alignment::Right,
+            (0.0, 0.0, 0.0, 0.78),
+        );
+    }
     draw_fitted_text(
         cr,
         &vol_text,
@@ -1093,8 +1245,8 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
     let top_y = slider_y - bar_h - bar_gap * 0.5;
     let bot_y = slider_y + bar_gap * 0.5;
 
-    // Recessed tracks
-    cr.set_source_rgb(18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0);
+    // Recessed tracks (keep crisp legibility when background is transparent)
+    cr.set_source_rgba(18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.48 + 0.52 * bg_alpha);
     rounded_rect_path(cr, track_x1, top_y, track_w, bar_h, bar_r);
     let _ = cr.fill();
     rounded_rect_path(cr, track_x1, bot_y, track_w, bar_h, bar_r);
@@ -1208,7 +1360,12 @@ pub fn render_key_vertical_slider(
     h: f64,
     p: &VerticalSliderVisualParams<'_>,
 ) {
-    // Strictly transparent backdrop — only apply a subtle translucent crimson tint when muted
+    // Adjustable dark backdrop tint (default 0% = strictly transparent over page wallpapers)
+    let bg_alpha = (p.bg_opacity.min(100) as f64) / 100.0;
+    if bg_alpha > 0.005 {
+        cr.set_source_rgba(20.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, bg_alpha);
+        let _ = cr.paint();
+    }
     if p.muted {
         cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.16);
         let _ = cr.paint();
@@ -1423,8 +1580,9 @@ pub fn render_key_vertical_slider(
     }
 }
 
-/// Renders standalone `1×1` LCD keys (`Mute Toggle`, `Set Volume`, `Switch Default Device`)
-/// onto a strictly transparent canvas so custom Stream Deck page wallpapers shine cleanly through.
+/// Renders standalone `1×1` LCD keys (`Mute Toggle`, `Volume Up`, `Volume Down`,
+/// `Set Volume`, `Switch Default Device`) onto a transparent or tinted canvas so custom
+/// Stream Deck page wallpapers shine cleanly through.
 pub fn render_key_standalone(
     cr: &cairo::Context,
     w: f64,
@@ -1433,15 +1591,32 @@ pub fn render_key_standalone(
 ) {
     let s = w.min(h) / 112.0;
     let custom_rgb = parse_hex(p.slider_color_hex).unwrap_or((0.0, 168.0 / 255.0, 1.0));
-    let effective_vu = p.live_meter && p.key_mode == KeyMode::MuteToggle;
+    let effective_vu = p.live_meter
+        && matches!(
+            p.key_mode,
+            KeyMode::MuteToggle | KeyMode::VolumeUp | KeyMode::VolumeDown
+        );
     let accent = if effective_vu {
         (61.0 / 255.0, 179.0 / 255.0, 86.0 / 255.0)
     } else {
         custom_rgb
     };
 
-    // Strictly transparent backdrop when unmuted; translucent crimson alert frame when muted
-    if p.muted && p.key_mode == KeyMode::MuteToggle {
+    // Adjustable dark backdrop tint (0% = strictly transparent over page wallpapers)
+    let bg_alpha = (p.bg_opacity.min(100) as f64) / 100.0;
+    if bg_alpha > 0.005 {
+        rounded_rect_path(cr, 1.0 * s, 1.0 * s, w - 2.0 * s, h - 2.0 * s, 14.0 * s);
+        cr.set_source_rgba(20.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, bg_alpha);
+        let _ = cr.fill();
+    }
+
+    // Translucent crimson alert frame when muted on mute/volume keys
+    let show_mute_alert = p.muted
+        && matches!(
+            p.key_mode,
+            KeyMode::MuteToggle | KeyMode::VolumeUp | KeyMode::VolumeDown
+        );
+    if show_mute_alert {
         rounded_rect_path(cr, 2.0 * s, 2.0 * s, w - 4.0 * s, h - 4.0 * s, 14.0 * s);
         cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.22);
         let _ = cr.fill_preserve();
@@ -1450,40 +1625,255 @@ pub fn render_key_standalone(
         let _ = cr.stroke();
     }
 
-    // Top device title with soft drop shadow for legibility over any deck wallpaper
-    draw_fitted_text(
-        cr,
-        p.title,
-        7.0 * s,
-        9.0 * s,
-        12.5 * s,
-        w - 14.0 * s,
-        true,
-        pango::Alignment::Center,
-        (0.0, 0.0, 0.0, 0.75),
-    );
-    draw_fitted_text(
-        cr,
-        p.title,
-        7.0 * s,
-        8.0 * s,
-        12.5 * s,
-        w - 14.0 * s,
-        true,
-        pango::Alignment::Center,
-        (0.95, 0.96, 1.0, 0.98),
-    );
+    let max_f = p.max_pct.max(100) as f64;
+    let display_vol = if p.key_mode == KeyMode::SetVolume {
+        p.preset_pct
+    } else {
+        p.volume_pct
+    };
+    let frac = (display_vol.clamp(0, p.max_pct) as f64) / max_f;
 
-    // Center curved DX mini-arc + icon
+    let value_txt = match p.key_mode {
+        KeyMode::MuteToggle => format_volume_text(p.volume_pct, p.muted, p.use_db),
+        KeyMode::VolumeUp => {
+            if p.muted {
+                "MUTE".to_string()
+            } else {
+                format_volume_text(p.volume_pct, false, p.use_db)
+            }
+        }
+        KeyMode::VolumeDown => {
+            if p.muted {
+                "MUTE".to_string()
+            } else {
+                format_volume_text(p.volume_pct, false, p.use_db)
+            }
+        }
+        KeyMode::SetVolume => format!("SET {}%", p.preset_pct.clamp(0, p.max_pct)),
+        KeyMode::SwitchDevice => {
+            if p.dual_enabled {
+                format!("DEV {}/2", p.active_slot)
+            } else {
+                "SWITCH".to_string()
+            }
+        }
+    };
+    let value_col = if show_mute_alert {
+        (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 1.0)
+    } else if display_vol > 100 && p.key_mode != KeyMode::SwitchDevice {
+        (251.0 / 255.0, 191.0 / 255.0, 36.0 / 255.0, 1.0)
+    } else {
+        (0.96, 0.98, 1.0, 1.0)
+    };
+
+    let draw_step_badge = |cr: &cairo::Context, cx: f64, cy: f64, r: f64, is_up: bool| {
+        let arm = r * 0.65;
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_width((r * 0.24).clamp(2.2, 4.5));
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+        cr.move_to(cx - arm, cy + 1.0 * s);
+        cr.line_to(cx + arm, cy + 1.0 * s);
+        if is_up {
+            cr.move_to(cx, cy - arm + 1.0 * s);
+            cr.line_to(cx, cy + arm + 1.0 * s);
+        }
+        let _ = cr.stroke();
+
+        cr.set_source_rgb(0.97, 0.98, 1.0);
+        cr.move_to(cx - arm, cy);
+        cr.line_to(cx + arm, cy);
+        if is_up {
+            cr.move_to(cx, cy - arm);
+            cr.line_to(cx, cy + arm);
+        }
+        let _ = cr.stroke();
+    };
+
+    if p.key_style == KeyGaugeStyle::LargeRadial {
+        // LARGE RADIAL GAUGE: fills the button with high-legibility value centered inside the ring
+        let cx = w * 0.5;
+        let cy = if p.show_device_name { h * 0.47 } else { h * 0.52 };
+        let arc_r = if p.show_device_name { 38.5 * s } else { 42.5 * s };
+        let arc_w = 7.5 * s;
+        let a_start = 138.0f64.to_radians();
+        let a_sweep = 264.0f64;
+
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_width(arc_w + 2.4 * s);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.46);
+        cr.new_path();
+        cr.arc(cx, cy, arc_r, a_start, (138.0 + a_sweep).to_radians());
+        let _ = cr.stroke();
+
+        cr.set_line_width(arc_w);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
+        cr.new_path();
+        cr.arc(cx, cy, arc_r, a_start, (138.0 + a_sweep).to_radians());
+        let _ = cr.stroke();
+
+        if !show_mute_alert && frac > 0.005 {
+            let arc_rgb = if effective_vu && p.peak > 0.02 {
+                vu_rgb((p.peak as f64).min(frac))
+            } else if display_vol > 100 {
+                (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0)
+            } else {
+                accent
+            };
+            let fill_frac = if effective_vu && p.peak > 0.02 {
+                (p.peak as f64).min(frac)
+            } else {
+                frac
+            };
+            cr.set_source_rgb(arc_rgb.0, arc_rgb.1, arc_rgb.2);
+            cr.new_path();
+            cr.arc(cx, cy, arc_r, a_start, (138.0 + a_sweep * fill_frac).to_radians());
+            let _ = cr.stroke();
+        }
+
+        if p.show_volume_label {
+            let inner_w = arc_r * 1.65;
+            let main_fs = if p.key_mode == KeyMode::SetVolume || p.key_mode == KeyMode::SwitchDevice {
+                16.0 * s
+            } else if p.use_db && !p.muted {
+                16.5 * s
+            } else if p.muted {
+                18.5 * s
+            } else {
+                23.5 * s
+            };
+            let has_step_sub = matches!(p.key_mode, KeyMode::VolumeUp | KeyMode::VolumeDown);
+            let txt_y = if has_step_sub {
+                cy - main_fs * 0.85
+            } else {
+                cy - main_fs * 0.62
+            };
+            draw_fitted_text(
+                cr,
+                &value_txt,
+                cx - inner_w * 0.5,
+                txt_y + 1.2 * s,
+                main_fs,
+                inner_w,
+                true,
+                pango::Alignment::Center,
+                (0.0, 0.0, 0.0, 0.80),
+            );
+            draw_fitted_text(
+                cr,
+                &value_txt,
+                cx - inner_w * 0.5,
+                txt_y,
+                main_fs,
+                inner_w,
+                true,
+                pango::Alignment::Center,
+                value_col,
+            );
+            if has_step_sub {
+                let step_lbl = if p.key_mode == KeyMode::VolumeUp {
+                    format!("+{}%", p.step_pct)
+                } else {
+                    format!("-{}%", p.step_pct)
+                };
+                draw_fitted_text(
+                    cr,
+                    &step_lbl,
+                    cx - inner_w * 0.5,
+                    cy + 7.5 * s,
+                    11.5 * s,
+                    inner_w,
+                    true,
+                    pango::Alignment::Center,
+                    (0.84, 0.88, 0.96, 0.92),
+                );
+            }
+        } else if matches!(p.key_mode, KeyMode::VolumeUp | KeyMode::VolumeDown) {
+            draw_step_badge(cr, cx, cy, 18.0 * s, p.key_mode == KeyMode::VolumeUp);
+        } else {
+            let icon_rgb = if show_mute_alert {
+                (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0)
+            } else {
+                (0.96, 0.97, 1.0)
+            };
+            draw_target_icon(
+                cr,
+                cx,
+                cy,
+                38.0 * s,
+                p.target_kind,
+                p.title,
+                p.node_name,
+                p.custom_icon_path,
+                p.desktop_icon_name,
+                show_mute_alert,
+                icon_rgb,
+            );
+        }
+
+        if p.show_device_name {
+            draw_fitted_text(
+                cr,
+                p.title,
+                6.0 * s,
+                h - 19.0 * s,
+                12.5 * s,
+                w - 12.0 * s,
+                true,
+                pango::Alignment::Center,
+                (0.0, 0.0, 0.0, 0.80),
+            );
+            draw_fitted_text(
+                cr,
+                p.title,
+                6.0 * s,
+                h - 20.0 * s,
+                12.5 * s,
+                w - 12.0 * s,
+                true,
+                pango::Alignment::Center,
+                (0.95, 0.96, 1.0, 0.98),
+            );
+        }
+        return;
+    }
+
+    // STANDARD STYLE: dynamically centers & enlarges the gauge whenever name/percentage labels are hidden
+    if p.show_device_name {
+        draw_fitted_text(
+            cr,
+            p.title,
+            7.0 * s,
+            9.0 * s,
+            12.5 * s,
+            w - 14.0 * s,
+            true,
+            pango::Alignment::Center,
+            (0.0, 0.0, 0.0, 0.75),
+        );
+        draw_fitted_text(
+            cr,
+            p.title,
+            7.0 * s,
+            8.0 * s,
+            12.5 * s,
+            w - 14.0 * s,
+            true,
+            pango::Alignment::Center,
+            (0.95, 0.96, 1.0, 0.98),
+        );
+    }
+
+    let (cy, arc_r, icon_sz, arc_w) = match (p.show_device_name, p.show_volume_label) {
+        (true, true) => (h * 0.53, 28.0 * s, 28.0 * s, 5.0 * s),
+        (false, true) => (h * 0.43, 33.5 * s, 32.0 * s, 6.0 * s),
+        (true, false) => (h * 0.58, 33.5 * s, 32.0 * s, 6.0 * s),
+        (false, false) => (h * 0.51, 39.5 * s, 38.0 * s, 6.5 * s),
+    };
     let cx = w * 0.5;
-    let cy = h * 0.53;
-    let arc_r = 28.0 * s;
-    let arc_w = 5.0 * s;
     let a_start = 145.0f64.to_radians();
     let a_sweep = 250.0f64;
 
     cr.set_line_cap(cairo::LineCap::Round);
-    // Subtle dark backing halo under track for crisp separation over busy wallpapers
     cr.set_line_width(arc_w + 2.0 * s);
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
     cr.new_path();
@@ -1496,14 +1886,7 @@ pub fn render_key_standalone(
     cr.arc(cx, cy, arc_r, a_start, (145.0 + a_sweep).to_radians());
     let _ = cr.stroke();
 
-    let max_f = p.max_pct.max(100) as f64;
-    let display_vol = if p.key_mode == KeyMode::SetVolume {
-        p.preset_pct
-    } else {
-        p.volume_pct
-    };
-    let frac = (display_vol.clamp(0, p.max_pct) as f64) / max_f;
-    if !p.muted && frac > 0.005 {
+    if !show_mute_alert && frac > 0.005 {
         let arc_rgb = if effective_vu && p.peak > 0.02 {
             vu_rgb((p.peak as f64).min(frac))
         } else if display_vol > 100 {
@@ -1522,63 +1905,57 @@ pub fn render_key_standalone(
         let _ = cr.stroke();
     }
 
-    let icon_rgb = if p.muted && p.key_mode == KeyMode::MuteToggle {
-        (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0)
+    if matches!(p.key_mode, KeyMode::VolumeUp | KeyMode::VolumeDown) {
+        draw_step_badge(cr, cx, cy, icon_sz * 0.52, p.key_mode == KeyMode::VolumeUp);
     } else {
-        (0.95, 0.96, 1.0)
-    };
-    draw_target_icon(
-        cr,
-        cx,
-        cy,
-        28.0 * s,
-        p.target_kind,
-        p.title,
-        p.node_name,
-        p.custom_icon_path,
-        p.desktop_icon_name,
-        p.muted && p.key_mode == KeyMode::MuteToggle,
-        icon_rgb,
-    );
+        let icon_rgb = if show_mute_alert {
+            (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0)
+        } else {
+            (0.95, 0.96, 1.0)
+        };
+        draw_target_icon(
+            cr,
+            cx,
+            cy,
+            icon_sz,
+            p.target_kind,
+            p.title,
+            p.node_name,
+            p.custom_icon_path,
+            p.desktop_icon_name,
+            show_mute_alert,
+            icon_rgb,
+        );
+    }
 
-    // Bottom status readout with soft drop shadow
-    let bottom_txt = match p.key_mode {
-        KeyMode::MuteToggle => format_volume_text(p.volume_pct, p.muted, p.use_db),
-        KeyMode::SetVolume => format!("SET {}%", p.preset_pct.clamp(0, p.max_pct)),
-        KeyMode::SwitchDevice => {
-            if p.dual_enabled {
-                format!("DEV {}/2", p.active_slot)
-            } else {
-                "SWITCH".to_string()
-            }
-        }
-    };
-    let bottom_col = if p.muted && p.key_mode == KeyMode::MuteToggle {
-        (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 1.0)
-    } else {
-        (0.95, 0.97, 1.0, 1.0)
-    };
-    let bottom_fs = if p.use_db && !p.muted { 12.0 * s } else { 14.0 * s };
-    draw_fitted_text(
-        cr,
-        &bottom_txt,
-        6.0 * s,
-        h - 22.0 * s,
-        bottom_fs,
-        w - 12.0 * s,
-        true,
-        pango::Alignment::Center,
-        (0.0, 0.0, 0.0, 0.78),
-    );
-    draw_fitted_text(
-        cr,
-        &bottom_txt,
-        6.0 * s,
-        h - 23.0 * s,
-        bottom_fs,
-        w - 12.0 * s,
-        true,
-        pango::Alignment::Center,
-        bottom_col,
-    );
+    if p.show_volume_label {
+        let bottom_txt = match p.key_mode {
+            KeyMode::VolumeUp => format!("+{}% · {}", p.step_pct, value_txt),
+            KeyMode::VolumeDown => format!("-{}% · {}", p.step_pct, value_txt),
+            _ => value_txt,
+        };
+        let bottom_fs = if p.use_db && !p.muted { 12.0 * s } else { 14.0 * s };
+        draw_fitted_text(
+            cr,
+            &bottom_txt,
+            6.0 * s,
+            h - 22.0 * s,
+            bottom_fs,
+            w - 12.0 * s,
+            true,
+            pango::Alignment::Center,
+            (0.0, 0.0, 0.0, 0.78),
+        );
+        draw_fitted_text(
+            cr,
+            &bottom_txt,
+            6.0 * s,
+            h - 23.0 * s,
+            bottom_fs,
+            w - 12.0 * s,
+            true,
+            pango::Alignment::Center,
+            value_col,
+        );
+    }
 }

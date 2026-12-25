@@ -365,7 +365,11 @@ impl BallistaAction for HotkeyAction {
         let kw = w * 0.72;
         let kh = h * 0.44;
         let kx = (w - kw) / 2.0;
-        let ky = (h - kh) / 2.0 - h * 0.06;
+        let ky = if crate::native_sdk::current_render_has_visible_label() {
+            (h - kh) / 2.0 - h * 0.06
+        } else {
+            (h - kh) / 2.0
+        };
         let r = (min_d * 0.08).clamp(4.0, 9.0);
 
         cr.new_sub_path();

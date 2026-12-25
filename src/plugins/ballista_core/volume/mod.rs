@@ -13,7 +13,7 @@ use backend::{
 use meter::{DialVuAnim, MeterLease, MeterTargetKey, PeakMeterService};
 use render::{
     render_dial, render_key_standalone, render_key_vertical_slider, DialStyle, DialVisualParams,
-    KeyMode, StandaloneKeyVisualParams, VerticalSliderVisualParams,
+    KeyGaugeStyle, KeyMode, StandaloneKeyVisualParams, VerticalSliderVisualParams,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,11 @@ const ROW_CLEAR_ICON_1: usize = 25;
 const ROW_CUSTOM_ICON_2: usize = 26;
 const ROW_CLEAR_ICON_2: usize = 27;
 const ROW_MOVE_STREAMS: usize = 28;
+const ROW_AUTO_STITCH: usize = 29;
+const ROW_KEY_STYLE: usize = 30;
+const ROW_SHOW_DEVICE_NAME: usize = 31;
+const ROW_SHOW_VOLUME_LABEL: usize = 32;
+const ROW_BG_OPACITY: usize = 33;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldBehavior {
@@ -147,6 +152,7 @@ pub struct SliderMasterConfig {
     pub has_custom_color: bool,
     pub show_label: bool,
     pub hold_behavior: HoldBehavior,
+    pub bg_opacity: u8,
 }
 
 impl SliderMasterConfig {
@@ -180,14 +186,63 @@ struct DeviceSliderState {
 }
 
 impl DeviceSliderState {
-    /// Strict column-isolated top-down greedy `1×2` vertical auto-stitching.
-    /// Two vertically adjacent eligible Volume Control keys in the same column stitch
-    /// automatically when targeting the same PipeWire output, input, or application stream.
-    /// Four stacked same-target keys cleanly form two independent `1×2` sliders (0–1 and 2–3).
+    /// Column-isolated `1×2` vertical auto-stitching that **preserves existing established pairs
+    /// first** before greedily pairing remaining unclaimed neighbors top-down.
+    /// This ensures dropping a 3rd Volume Control key above an existing bottom `1×2` slider
+    /// (e.g., Row 2 above Row 3+4) keeps Row 3+4 stitched instead of stealing Row 3.
     fn recompute(&mut self) {
         let mut next: HashMap<usize, StitchedSliderInfo> = HashMap::new();
         if self.grid_rows >= 2 && self.grid_cols >= 1 && self.tiles.len() >= 2 {
             let mut claimed: HashSet<usize> = HashSet::new();
+
+            // Phase 1: Preserve existing valid 1×2 pairs first so dropping an adjacent 3rd key
+            // never steals a tile out of an already-stitched slider.
+            let mut existing_masters: Vec<(usize, usize)> = self
+                .computed
+                .values()
+                .filter(|info| info.is_top)
+                .map(|info| (info.master_key, info.member_key))
+                .collect();
+            existing_masters.sort_unstable();
+            for (top_idx, bot_idx) in existing_masters {
+                let same_col = top_idx % self.grid_cols == bot_idx % self.grid_cols;
+                let vertically_adj = bot_idx == top_idx + self.grid_cols;
+                if !same_col || !vertically_adj {
+                    continue;
+                }
+                if let (Some(top_e), Some(bot_e)) =
+                    (self.tiles.get(&top_idx), self.tiles.get(&bot_idx))
+                {
+                    if !claimed.contains(&top_idx)
+                        && !claimed.contains(&bot_idx)
+                        && top_e.config.target_signature() == bot_e.config.target_signature()
+                    {
+                        claimed.insert(top_idx);
+                        claimed.insert(bot_idx);
+                        let master_cfg = top_e.config.clone();
+                        next.insert(
+                            top_idx,
+                            StitchedSliderInfo {
+                                master_key: top_idx,
+                                member_key: bot_idx,
+                                is_top: true,
+                                master_config: master_cfg.clone(),
+                            },
+                        );
+                        next.insert(
+                            bot_idx,
+                            StitchedSliderInfo {
+                                master_key: top_idx,
+                                member_key: bot_idx,
+                                is_top: false,
+                                master_config: master_cfg,
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Phase 2: Pair any remaining unclaimed adjacent same-target keys top-down per column.
             for c in 0..self.grid_cols {
                 let mut r = 0usize;
                 while r + 1 < self.grid_rows {
@@ -421,7 +476,7 @@ fn parse_key_slot_idx(slot: &str) -> Option<usize> {
     slot.strip_prefix("key_")?.parse::<usize>().ok()
 }
 
-fn build_device_options(snap: &AudioGraphSnapshot, kind: TargetKind) -> Vec<(String, String)> {
+pub(crate) fn build_device_options(snap: &AudioGraphSnapshot, kind: TargetKind) -> Vec<(String, String)> {
     let mut list = Vec::new();
     match kind {
         TargetKind::Sink => {
@@ -467,7 +522,7 @@ fn build_device_options(snap: &AudioGraphSnapshot, kind: TargetKind) -> Vec<(Str
     list
 }
 
-fn build_app_options(snap: &AudioGraphSnapshot) -> Vec<String> {
+pub(crate) fn build_app_options(snap: &AudioGraphSnapshot) -> Vec<String> {
     let mut apps = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for a in &snap.apps {
@@ -534,6 +589,11 @@ pub struct VolumeControlAction {
     custom_icon_2: String,
 
     // Shared control & appearance settings
+    auto_stitch: bool,
+    key_style: KeyGaugeStyle,
+    show_device_name: bool,
+    show_volume_label: bool,
+    bg_opacity: u8,
     step_pct: i32,
     max_pct: i32,
     preset_pct: i32,
@@ -607,6 +667,11 @@ impl VolumeControlAction {
             custom_name_2: String::new(),
             custom_icon_2: String::new(),
 
+            auto_stitch: true,
+            key_style: KeyGaugeStyle::Standard,
+            show_device_name: true,
+            show_volume_label: true,
+            bg_opacity: 0,
             step_pct: 5,
             max_pct: 100,
             preset_pct: 50,
@@ -719,18 +784,18 @@ impl VolumeControlAction {
         }
     }
 
-    fn effective_show_label(&self) -> bool {
-        self.stitched
-            .as_ref()
-            .map(|s| s.master_config.show_label)
-            .unwrap_or(self.show_slider_label)
-    }
-
     fn effective_hold_behavior(&self) -> HoldBehavior {
         self.stitched
             .as_ref()
             .map(|s| s.master_config.hold_behavior)
             .unwrap_or(self.hold_behavior)
+    }
+
+    fn effective_bg_opacity(&self) -> u8 {
+        self.stitched
+            .as_ref()
+            .map(|s| s.master_config.bg_opacity)
+            .unwrap_or(self.bg_opacity)
     }
 
     fn own_slider_master_config(&self) -> SliderMasterConfig {
@@ -756,6 +821,7 @@ impl VolumeControlAction {
             has_custom_color: self.has_custom_color,
             show_label: self.show_slider_label,
             hold_behavior: self.hold_behavior,
+            bg_opacity: self.bg_opacity,
         }
     }
 
@@ -782,6 +848,7 @@ impl VolumeControlAction {
         );
         updates.insert("show_slider_label".into(), json!(self.show_slider_label));
         updates.insert("hold_behavior".into(), json!(self.hold_behavior.as_str()));
+        updates.insert("bg_opacity".into(), json!(self.bg_opacity));
         updates
     }
 
@@ -810,6 +877,7 @@ impl VolumeControlAction {
         }
         ctx.set_setting("show_slider_label", json!(cfg.show_label));
         ctx.set_setting("hold_behavior", json!(cfg.hold_behavior.as_str()));
+        ctx.set_setting("bg_opacity", json!(cfg.bg_opacity));
     }
 
     fn sync_from_settings(&mut self, ctx: &ActionContext) {
@@ -865,6 +933,16 @@ impl VolumeControlAction {
 
         self.show_slider_label = ctx.get_bool("show_slider_label", false);
         self.hold_behavior = HoldBehavior::from_str(&ctx.get_str("hold_behavior", "repeat"));
+        self.auto_stitch = ctx.get_bool("auto_stitch", true);
+        self.key_style = KeyGaugeStyle::from_str(&ctx.get_str("key_style", "standard"));
+        self.show_device_name = ctx.get_bool("show_device_name", true);
+        self.show_volume_label = ctx.get_bool("show_volume_label", true);
+        let default_bg_op = if self.surface == SlotSurface::Dial {
+            100usize
+        } else {
+            0usize
+        };
+        self.bg_opacity = ctx.get_usize("bg_opacity", default_bg_op).min(100) as u8;
 
         if !self.dual_enabled
             && !(self.surface == SlotSurface::Key && self.key_mode == KeyMode::SwitchDevice)
@@ -890,10 +968,11 @@ impl VolumeControlAction {
             .map(|d| (d.grid_rows, d.grid_cols))
             .unwrap_or((0, 0));
 
-        // Automatic 1x2 stitching: eligible on all default `MuteToggle` (and legacy `VolumeSlider`)
-        // LCD keys. Explicit `SetVolume` & `SwitchDevice` keys remain 1x1 standalone.
+        // Automatic 1x2 stitching: eligible on `MuteToggle` LCD keys when `auto_stitch` is ON.
+        // Explicit `VolumeUp`, `VolumeDown`, `SetVolume`, `SwitchDevice`, or opted-out keys stay 1x1.
         let eligible = self.surface == SlotSurface::Key
             && self.key_mode == KeyMode::MuteToggle
+            && self.auto_stitch
             && grid_rows >= 2
             && grid_cols >= 1
             && self.slot_key.is_some()
@@ -1108,6 +1187,22 @@ impl BallistaAction for VolumeControlAction {
         }
         match self.key_mode {
             KeyMode::MuteToggle => self.toggle_active_mute(ctx),
+            KeyMode::VolumeUp => {
+                let step = self.effective_step();
+                let now = Instant::now();
+                self.adjust_volume_by(step, ctx);
+                self.key_held_since = Some(now);
+                self.last_repeat_at = Some(now);
+                self.long_press_fired = false;
+            }
+            KeyMode::VolumeDown => {
+                let step = self.effective_step();
+                let now = Instant::now();
+                self.adjust_volume_by(-step, ctx);
+                self.key_held_since = Some(now);
+                self.last_repeat_at = Some(now);
+                self.long_press_fired = false;
+            }
             KeyMode::SetVolume => {
                 let (kind, tid, _, _) = self.effective_target();
                 if self.service.is_target_excluded(kind, &tid) {
@@ -1233,7 +1328,7 @@ impl BallistaAction for VolumeControlAction {
             }
         }
 
-        // 3. Handle Volume Slider key hold behavior (Hold-to-Repeat / Long-Press Mute)
+        // 3. Handle Volume Slider key hold behavior (1x2 slider OR standalone Volume Up / Down repeat)
         if let Some(held_at) = self.key_held_since {
             if self.surface == SlotSurface::Key && self.stitched.is_some() {
                 match self.effective_hold_behavior() {
@@ -1261,6 +1356,26 @@ impl BallistaAction for VolumeControlAction {
                         }
                     }
                     HoldBehavior::Disabled => {}
+                }
+            } else if self.surface == SlotSurface::Key
+                && matches!(self.key_mode, KeyMode::VolumeUp | KeyMode::VolumeDown)
+            {
+                if now.duration_since(held_at) >= Duration::from_millis(350) {
+                    let due = self
+                        .last_repeat_at
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(110))
+                        .unwrap_or(true);
+                    if due {
+                        self.last_repeat_at = Some(now);
+                        let step = self.effective_step();
+                        let delta = if self.key_mode == KeyMode::VolumeDown {
+                            -step
+                        } else {
+                            step
+                        };
+                        self.adjust_volume_by(delta, ctx);
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -1324,10 +1439,16 @@ impl BallistaAction for VolumeControlAction {
         let use_db = ctx.get_str("volume_format", "percent").eq_ignore_ascii_case("db");
         let hold_beh = HoldBehavior::from_str(&ctx.get_str("hold_behavior", "repeat"));
         let show_lbl = ctx.get_bool("show_slider_label", false);
+        let auto_stitch = ctx.get_bool("auto_stitch", true);
+        let key_style = KeyGaugeStyle::from_str(&ctx.get_str("key_style", "standard"));
+        let show_dev_name = ctx.get_bool("show_device_name", true);
+        let show_vol_lbl = ctx.get_bool("show_volume_label", true);
+        let def_bg_op = if is_dial { 100.0 } else { 0.0 };
+        let bg_opacity = ctx.get_f64("bg_opacity", def_bg_op).clamp(0.0, 100.0);
         let icon_1 = ctx.get_str("custom_icon", "");
         let icon_2 = ctx.get_str("custom_icon_2", "");
 
-        let stitched = if is_key && key_mode == KeyMode::MuteToggle {
+        let stitched = if is_key && key_mode == KeyMode::MuteToggle && auto_stitch {
             parse_key_slot_idx(ctx.slot)
                 .and_then(|k| slider_registry().lookup(ctx.device_key, k).0)
                 .or_else(|| self.stitched.clone())
@@ -1366,11 +1487,23 @@ impl BallistaAction for VolumeControlAction {
         let mut r1 = make_row(ROW_KEY_MODE, "ComboRow", "Key Mode");
         r1.options = vec![
             "Mute Toggle".into(),
+            "Volume Up (+)".into(),
+            "Volume Down (-)".into(),
             "Set Volume".into(),
             "Switch Default Device".into(),
         ];
         r1.selected = key_mode.index();
         r1.visible = is_key && !is_stitched;
+
+        // Row 29: Auto-Stitch 1x2 Slider opt-in/out (shown on MuteToggle keys, including stitched pairs)
+        let mut r29 = make_row(ROW_AUTO_STITCH, "SwitchRow", "Auto-Stitch 1×2 Slider");
+        r29.subtitle = if is_stitched {
+            "Turn off to unpair this key into a standalone Mute Toggle".into()
+        } else {
+            "Pair vertically adjacent same-target Volume keys into a 1×2 fader".into()
+        };
+        r29.active = auto_stitch;
+        r29.visible = is_key && key_mode == KeyMode::MuteToggle;
 
         // Row 2: Dial Style (Dials only)
         let mut r2 = make_row(ROW_DIAL_STYLE, "ComboRow", "Dial Style");
@@ -1519,7 +1652,9 @@ impl BallistaAction for VolumeControlAction {
         let mut r15 = make_row(ROW_STEP_SIZE, "ComboRow", "Volume Step Size");
         r15.options = STEP_OPTIONS.iter().map(|s| (*s).to_string()).collect();
         r15.selected = STEP_VALUES.iter().position(|&v| v == step_pct).unwrap_or(2);
-        r15.visible = is_dial || is_slider_master;
+        r15.visible = is_dial
+            || is_slider_master
+            || (is_key && !is_stitched && matches!(key_mode, KeyMode::VolumeUp | KeyMode::VolumeDown));
 
         // Row 16: Max Volume
         let mut r16 = make_row(ROW_MAX_VOL, "ComboRow", "Max Volume Cap");
@@ -1570,6 +1705,34 @@ impl BallistaAction for VolumeControlAction {
         r21.subtitle = "Display device name and volume readout on the 1×2 slider".into();
         r21.active = show_lbl;
         r21.visible = is_slider_master;
+
+        // Row 30..32: Standalone Key Gauge Layout & Label Customization
+        let mut r30 = make_row(ROW_KEY_STYLE, "ComboRow", "Key Gauge Style");
+        r30.options = vec![
+            "Standard (Icon Inside)".into(),
+            "Large Radial (Value Inside)".into(),
+        ];
+        r30.selected = key_style.index();
+        r30.visible = is_key && !is_stitched;
+
+        let mut r31 = make_row(ROW_SHOW_DEVICE_NAME, "SwitchRow", "Show Device Name");
+        r31.subtitle = "Hide to enlarge and center the volume gauge".into();
+        r31.active = show_dev_name;
+        r31.visible = is_key && !is_stitched;
+
+        let mut r32 = make_row(ROW_SHOW_VOLUME_LABEL, "SwitchRow", "Show Volume Value");
+        r32.subtitle = "Display % / dB readout on the button".into();
+        r32.active = show_vol_lbl;
+        r32.visible = is_key && !is_stitched;
+
+        // Row 33: Background Opacity (0% = fully transparent over wallpapers, 100% = solid card)
+        let mut r33 = make_row(ROW_BG_OPACITY, "SpinRow", "Background Opacity (%)");
+        r33.subtitle = "0% = fully transparent over wallpapers · 100% = solid backdrop".into();
+        r33.min = 0.0;
+        r33.max = 100.0;
+        r33.step = 5.0;
+        r33.value = bg_opacity;
+        r33.visible = !is_stitched_bottom;
 
         // Row 22 & 23: Display Names
         let mut r22 = make_row(
@@ -1630,7 +1793,7 @@ impl BallistaAction for VolumeControlAction {
 
         vec![
             r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r28, r11, r12, r13, r14, r15, r16, r17,
-            r18, r19, r20, r21, r22, r23, r24, r25, r26, r27,
+            r18, r19, r20, r21, r29, r30, r31, r32, r33, r22, r23, r24, r25, r26, r27,
         ]
     }
 
@@ -1826,6 +1989,32 @@ impl BallistaAction for VolumeControlAction {
                     ctx.set_setting("custom_name_2", json!(txt));
                 }
             }
+            ROW_AUTO_STITCH => {
+                if let Some(active) = change.active {
+                    ctx.set_setting("auto_stitch", json!(active));
+                    refresh_rows = true;
+                }
+            }
+            ROW_KEY_STYLE => {
+                if let Some(sel) = change.selected {
+                    ctx.set_setting("key_style", json!(KeyGaugeStyle::from_index(sel).as_str()));
+                }
+            }
+            ROW_SHOW_DEVICE_NAME => {
+                if let Some(active) = change.active {
+                    ctx.set_setting("show_device_name", json!(active));
+                }
+            }
+            ROW_SHOW_VOLUME_LABEL => {
+                if let Some(active) = change.active {
+                    ctx.set_setting("show_volume_label", json!(active));
+                }
+            }
+            ROW_BG_OPACITY => {
+                if let Some(val) = change.value {
+                    ctx.set_setting("bg_opacity", json!(val.round().clamp(0.0, 100.0) as u64));
+                }
+            }
             _ => {}
         }
 
@@ -1842,6 +2031,7 @@ impl BallistaAction for VolumeControlAction {
                 | ROW_LIVE_METER
                 | ROW_SLIDER_COLOR
                 | ROW_SHOW_SLIDER_LABEL
+                | ROW_BG_OPACITY
                 | ROW_CUSTOM_NAME_1
         );
 
@@ -1878,6 +2068,7 @@ impl BallistaAction for VolumeControlAction {
                 has_custom_color: has_col,
                 show_label: ctx.get_bool("show_slider_label", false),
                 hold_behavior: HoldBehavior::from_str(&ctx.get_str("hold_behavior", "repeat")),
+                bg_opacity: ctx.get_usize("bg_opacity", 0).min(100) as u8,
             };
             slider_registry().mirror_partner_config(ctx.device_key, bot_key, next_cfg);
         }
@@ -1987,30 +2178,44 @@ impl BallistaAction for VolumeControlAction {
                     dual_enabled: self.dual_enabled,
                     active_slot: self.active_slot,
                     flash_text: flash,
+                    bg_opacity: self.effective_bg_opacity(),
                 };
                 render_dial(cr, w, h, &params);
                 true
             }
             SlotSurface::Key => {
-                if let Some(ref st) = self.stitched {
+                let live_stitched = if self.auto_stitch && self.key_mode == KeyMode::MuteToggle {
+                    self.slot_key
+                        .and_then(|k| slider_registry().lookup(&self.device_key, k).0)
+                        .or_else(|| self.stitched.clone())
+                } else {
+                    None
+                };
+                if let Some(ref st) = live_stitched {
                     let params = VerticalSliderVisualParams {
                         is_top: st.is_top,
-                        title,
+                        title: if !st.master_config.custom_name.trim().is_empty() {
+                            st.master_config.custom_name.trim()
+                        } else {
+                            title
+                        },
                         volume_pct: self.cached_status.volume_pct,
-                        max_pct,
+                        max_pct: st.master_config.max_pct,
                         muted: self.cached_status.muted,
-                        use_db,
-                        live_meter,
+                        use_db: st.master_config.use_db,
+                        live_meter: st.master_config.live_meter && kind != TargetKind::App,
                         peak: self.vu.peak_l.max(self.vu.peak_r),
                         peak_hold: self.vu.peak_hold,
-                        slider_color_hex: slider_color,
-                        show_label: self.effective_show_label(),
+                        slider_color_hex: &st.master_config.slider_color,
+                        show_label: st.master_config.show_label,
+                        bg_opacity: st.master_config.bg_opacity,
                     };
                     render_key_vertical_slider(cr, w, h, &params);
                     true
                 } else {
                     let params = StandaloneKeyVisualParams {
                         key_mode: self.key_mode,
+                        key_style: self.key_style,
                         target_kind: kind,
                         title,
                         node_name: &self.cached_status.node_name,
@@ -2018,6 +2223,7 @@ impl BallistaAction for VolumeControlAction {
                         desktop_icon_name: self.cached_status.icon_name.as_deref(),
                         volume_pct: self.cached_status.volume_pct,
                         preset_pct: self.preset_pct,
+                        step_pct: self.step_pct,
                         max_pct,
                         muted: self.cached_status.muted,
                         use_db,
@@ -2026,6 +2232,9 @@ impl BallistaAction for VolumeControlAction {
                         slider_color_hex: slider_color,
                         dual_enabled: self.dual_enabled,
                         active_slot: self.active_slot,
+                        show_device_name: self.show_device_name,
+                        show_volume_label: self.show_volume_label,
+                        bg_opacity: self.effective_bg_opacity(),
                     };
                     render_key_standalone(cr, w, h, &params);
                     true
@@ -2658,6 +2867,7 @@ mod tests {
                     dual_enabled: true,
                     active_slot: 1,
                     flash_text: None,
+                    bg_opacity: 100,
                 },
             );
         }
@@ -2682,6 +2892,7 @@ mod tests {
                     peak_hold: 0.0,
                     slider_color_hex: "#ffffff",
                     show_label: false,
+                    bg_opacity: 0,
                 },
             );
         }
@@ -2729,6 +2940,7 @@ mod tests {
                     peak_hold: 0.0,
                     slider_color_hex: "#ffffff",
                     show_label: false,
+                    bg_opacity: 0,
                 },
             );
         }
@@ -2755,6 +2967,7 @@ mod tests {
                 112.0,
                 &StandaloneKeyVisualParams {
                     key_mode: KeyMode::MuteToggle,
+                    key_style: KeyGaugeStyle::Standard,
                     target_kind: TargetKind::Sink,
                     title: "Speakers",
                     node_name: "alsa_output.speakers",
@@ -2762,6 +2975,7 @@ mod tests {
                     desktop_icon_name: None,
                     volume_pct: 45,
                     preset_pct: 50,
+                    step_pct: 5,
                     max_pct: 100,
                     muted: false,
                     use_db: false,
@@ -2770,6 +2984,9 @@ mod tests {
                     slider_color_hex: "#00a8ff",
                     dual_enabled: false,
                     active_slot: 1,
+                    show_device_name: true,
+                    show_volume_label: true,
+                    bg_opacity: 0,
                 },
             );
         }
@@ -2830,7 +3047,7 @@ mod tests {
                     volume_pct: c.3, max_pct: c.4, muted: c.5, use_db: c.6, live_meter: c.7,
                     peak_l: c.8, peak_r: c.9, peak_hold: c.10, is_adjusting: c.11,
                     slider_color_hex: c.12, is_default: c.13, dual_enabled: c.14,
-                    active_slot: c.15, flash_text: None,
+                    active_slot: c.15, flash_text: None, bg_opacity: 100,
                 });
                 let _ = cr.restore();
             }
@@ -2846,7 +3063,7 @@ mod tests {
                     volume_pct: c.3, max_pct: c.4, muted: c.5, use_db: c.6, live_meter: c.7,
                     peak_l: c.8, peak_r: c.9, peak_hold: c.10, is_adjusting: c.11,
                     slider_color_hex: c.12, is_default: c.13, dual_enabled: c.14,
-                    active_slot: c.15, flash_text: None,
+                    active_slot: c.15, flash_text: None, bg_opacity: 100,
                 });
                 let _ = cr.restore();
             }
@@ -2872,7 +3089,7 @@ mod tests {
                     render_key_vertical_slider(&cr, 112.0, 112.0, &VerticalSliderVisualParams {
                         is_top, title: c.8, volume_pct: c.0, max_pct: c.1,
                         muted: c.2, use_db: false, live_meter: c.3, peak: c.4, peak_hold: c.5,
-                        slider_color_hex: c.6, show_label: c.7,
+                        slider_color_hex: c.6, show_label: c.7, bg_opacity: 0,
                     });
                     let _ = cr.restore();
                 }
@@ -2893,10 +3110,11 @@ mod tests {
                 cr.rectangle(0.0, 0.0, 112.0, 112.0);
                 cr.clip();
                 render_key_standalone(&cr, 112.0, 112.0, &StandaloneKeyVisualParams {
-                    key_mode: c.0, target_kind: c.1, title: c.2, node_name: c.2,
+                    key_mode: c.0, key_style: KeyGaugeStyle::Standard, target_kind: c.1, title: c.2, node_name: c.2,
                     custom_icon_path: "", desktop_icon_name: None, volume_pct: c.3,
-                    preset_pct: c.4, max_pct: c.5, muted: c.6, use_db: false, live_meter: c.7,
+                    preset_pct: c.4, step_pct: 5, max_pct: c.5, muted: c.6, use_db: false, live_meter: c.7,
                     peak: c.8, slider_color_hex: c.9, dual_enabled: c.10, active_slot: c.11,
+                    show_device_name: true, show_volume_label: true, bg_opacity: 0,
                 });
                 let _ = cr.restore();
             }
@@ -2955,6 +3173,7 @@ mod tests {
                         dual_enabled: false,
                         active_slot: 1,
                         flash_text: None,
+                        bg_opacity: 100,
                     },
                 );
             }
@@ -3198,6 +3417,7 @@ mod tests {
                     112.0,
                     &StandaloneKeyVisualParams {
                         key_mode: mode,
+                        key_style: KeyGaugeStyle::Standard,
                         target_kind: TargetKind::Sink,
                         title: "Elgato Wave XLR",
                         node_name: "alsa_output.wave_xlr",
@@ -3205,6 +3425,7 @@ mod tests {
                         desktop_icon_name: None,
                         volume_pct: 100,
                         preset_pct: 50,
+                        step_pct: 5,
                         max_pct: 100,
                         muted: false,
                         use_db: false,
@@ -3213,6 +3434,9 @@ mod tests {
                         slider_color_hex: hex,
                         dual_enabled: false,
                         active_slot: 1,
+                        show_device_name: true,
+                        show_volume_label: true,
+                        bg_opacity: 0,
                     },
                 );
             }
@@ -3365,5 +3589,150 @@ Sink Input #106
         // #103 (routed into WaveController sink), #104 (wave_sink_monitor), and
         // #105 (ballista_vu) are strictly untouched.
         assert_eq!(movable, vec![101, 102, 106]);
+    }
+
+    #[test]
+    fn three_stacked_volume_keys_preserve_existing_bottom_slider_and_support_auto_stitch_opt_out() {
+        let dkey = "TEST_VOL_3STACK_XL";
+        let decks = vec![crate::native_sdk::plugin::DeckDeviceInfo {
+            device_key: dkey.into(),
+            display_name: "Stream Deck XL".into(),
+            page_names: vec!["Page 1".into()],
+            has_touchscreen: false,
+            grid_rows: 4,
+            grid_cols: 8,
+        }];
+        let profiles = vec!["Default".to_string()];
+        let mut s_r3 = HashMap::from([("target_id".into(), json!(DEFAULT_SINK_TOKEN))]);
+        let mut s_r4 = HashMap::from([("target_id".into(), json!(DEFAULT_SINK_TOKEN))]);
+        let mut s_r2 = HashMap::from([("target_id".into(), json!(DEFAULT_SINK_TOKEN))]);
+
+        // 1. Establish a 1x2 slider at Row 3 Col 5 (key 20) + Row 4 Col 5 (key 28)
+        let mut a20 = VolumeControlAction::new();
+        let mut a28 = VolumeControlAction::new();
+        {
+            let mut ctx = ActionContext::with_decks("key_20", &mut s_r3, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a20.on_load(&mut ctx);
+        }
+        {
+            let mut ctx = ActionContext::with_decks("key_28", &mut s_r4, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a28.on_load(&mut ctx);
+        }
+        {
+            let mut ctx = ActionContext::with_decks("key_20", &mut s_r3, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a20.on_tick(&mut ctx);
+        }
+        assert!(a20.stitched.as_ref().is_some_and(|s| s.is_top && s.member_key == 28));
+        assert!(a28.stitched.as_ref().is_some_and(|s| !s.is_top && s.master_key == 20));
+
+        // 2. Drop a 3rd Volume Control key onto Row 2 Col 5 (key 12) directly ABOVE key 20!
+        //    Existing pair (20 + 28) MUST stay intact instead of key 12 stealing key 20!
+        let mut a12 = VolumeControlAction::new();
+        {
+            let mut ctx = ActionContext::with_decks("key_12", &mut s_r2, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a12.on_load(&mut ctx);
+        }
+        assert!(a12.stitched.is_none(), "3rd key dropped above existing pair must remain standalone");
+        let (st20, _) = slider_registry().lookup(dkey, 20);
+        let (st28, _) = slider_registry().lookup(dkey, 28);
+        assert!(st20.is_some_and(|s| s.is_top && s.member_key == 28));
+        assert!(st28.is_some_and(|s| !s.is_top && s.master_key == 20));
+
+        // 3. Turning off `auto_stitch` on key 28 unpairs (20 + 28), allowing (12 + 20) to pair!
+        {
+            let mut ctx = ActionContext::with_decks("key_28", &mut s_r4, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a28.on_config_changed(
+                &mut ctx,
+                ROW_AUTO_STITCH,
+                ConfigChange {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(a28.stitched.is_none());
+        let (st12, _) = slider_registry().lookup(dkey, 12);
+        let (st20_new, _) = slider_registry().lookup(dkey, 20);
+        assert!(st12.is_some_and(|s| s.is_top && s.member_key == 20));
+        assert!(st20_new.is_some_and(|s| !s.is_top && s.master_key == 12));
+    }
+
+    #[test]
+    fn dial_bg_opacity_zero_renders_transparent_card_for_wallpapers_and_large_radial_renders() {
+        for style in [DialStyle::Dx, DialStyle::Slider] {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                render_dial(
+                    &cr,
+                    200.0,
+                    100.0,
+                    &DialVisualParams {
+                        style,
+                        target_kind: TargetKind::Sink,
+                        title: "Speakers",
+                        subtitle: "Output",
+                        node_name: "alsa_output.speakers",
+                        custom_icon_path: "",
+                        desktop_icon_name: None,
+                        volume_pct: 65,
+                        max_pct: 100,
+                        muted: false,
+                        use_db: false,
+                        live_meter: false,
+                        peak_l: 0.0,
+                        peak_r: 0.0,
+                        peak_hold: 0.0,
+                        is_adjusting: false,
+                        slider_color_hex: "#9146ff",
+                        is_default: false,
+                        dual_enabled: false,
+                        active_slot: 1,
+                        flash_text: None,
+                        bg_opacity: 0,
+                    },
+                );
+            }
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            // Outer bezel (0,0) and empty interior corner (195, 95) must have alpha == 0!
+            assert_eq!(data[3], 0, "{style:?} outer corner must be transparent at 0% opacity");
+            let off = 95 * stride + 195 * 4;
+            assert_eq!(data[off + 3], 0, "{style:?} card interior background must be transparent at 0% opacity");
+        }
+
+        // Verify LargeRadial + VolumeUp/VolumeDown standalone key rendering
+        for mode in [KeyMode::MuteToggle, KeyMode::VolumeUp, KeyMode::VolumeDown] {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 112, 112).unwrap();
+            let cr = cairo::Context::new(&surf).unwrap();
+            render_key_standalone(
+                &cr,
+                112.0,
+                112.0,
+                &StandaloneKeyVisualParams {
+                    key_mode: mode,
+                    key_style: KeyGaugeStyle::LargeRadial,
+                    target_kind: TargetKind::Sink,
+                    title: "Speakers",
+                    node_name: "alsa_output.speakers",
+                    custom_icon_path: "",
+                    desktop_icon_name: None,
+                    volume_pct: 72,
+                    preset_pct: 50,
+                    step_pct: 5,
+                    max_pct: 100,
+                    muted: false,
+                    use_db: false,
+                    live_meter: false,
+                    peak: 0.0,
+                    slider_color_hex: "#9146ff",
+                    dual_enabled: false,
+                    active_slot: 1,
+                    show_device_name: false,
+                    show_volume_label: true,
+                    bg_opacity: 0,
+                },
+            );
+        }
     }
 }

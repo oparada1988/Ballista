@@ -543,6 +543,41 @@ impl NativePluginHost {
             }
         }
 
+        // Sort desired slots deterministically so stitched pairs/grids always mount in a stable order
+        desired.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // 1. Remove stale slots from the previous page FIRST so old page tiles never linger in
+        //    auto-stitch registries while the new page's slots mount.
+        let mut stitch_topology_changed = false;
+        {
+            let desired_meta: HashMap<&str, (&str, &str, &str)> = desired
+                .iter()
+                .map(|(slot, pid, aid, uuid, _)| {
+                    (slot.as_str(), (pid.as_str(), aid.as_str(), uuid.as_str()))
+                })
+                .collect();
+            if let Some(rt) = guard.decks.get_mut(device_key) {
+                rt.instances.retain(|slot, inst| {
+                    let keep = desired_meta
+                        .get(slot.as_str())
+                        .map(|&(pid, aid, uuid)| {
+                            inst.plugin_id == pid && inst.action_id == aid && inst.action_uuid == uuid
+                        })
+                        .unwrap_or(false);
+                    if !keep
+                        && matches!(
+                            inst.action_id.as_str(),
+                            "ballista.media" | "ballista.volume_control"
+                        )
+                    {
+                        stitch_topology_changed = true;
+                    }
+                    keep
+                });
+            }
+        }
+
+        // 2. Mount / refresh all slots on the current page.
         for (slot, plugin_id, action_id, action_uuid, settings) in desired {
             seen_slots.insert(slot.clone());
             let same_instance = guard
@@ -581,6 +616,13 @@ impl NativePluginHost {
                     }
                 }
                 continue;
+            }
+
+            if matches!(
+                action_id.as_str(),
+                "ballista.media" | "ballista.volume_control"
+            ) {
+                stitch_topology_changed = true;
             }
 
             let created = guard
@@ -626,9 +668,57 @@ impl NativePluginHost {
             }
         }
 
-        // Remove stale native instances not on THIS device's current page/folder
+        // Remove any remaining stale native instances not on THIS device's current page/folder
         if let Some(rt) = guard.decks.get_mut(device_key) {
             rt.instances.retain(|slot, _| seen_slots.contains(slot));
+        }
+
+        // 3. Immediate stitch-settle pass: whenever auto-stitchable Media or Volume slots were
+        //    added/removed (e.g. returning to a page with stitched middle dials, 2×2/3×3 art grid,
+        //    or 1×2 volume sliders), run one synchronous `on_tick` across those siblings BEFORE
+        //    returning so every tile has its finalized stitched state & fresh RPC visual_gen on
+        //    the very first rendered frame (zero 1-second unstitched flash!).
+        if stitch_topology_changed {
+            let mut settle_slots: Vec<String> = guard
+                .decks
+                .get(device_key)
+                .map(|rt| {
+                    rt.instances
+                        .iter()
+                        .filter(|(_, inst)| {
+                            matches!(
+                                inst.action_id.as_str(),
+                                "ballista.media" | "ballista.volume_control"
+                            )
+                        })
+                        .map(|(slot, _)| slot.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            settle_slots.sort();
+            if let Some(rt) = guard.decks.get_mut(device_key) {
+                for slot in settle_slots {
+                    if let Some(inst) = rt.instances.get_mut(&slot) {
+                        let mut ctx = ActionContext::with_decks(
+                            &slot,
+                            &mut inst.settings,
+                            &deck.available_profiles,
+                            &deck.active_profile_name,
+                            deck.current_page_idx,
+                            deck.total_pages,
+                            deck.current_brightness,
+                            device_key,
+                            &avail_decks,
+                        );
+                        inst.action.on_tick(&mut ctx);
+                        inst.last_tick = Instant::now();
+                        let cmds = ctx.commands;
+                        if !cmds.is_empty() {
+                            emitted.push((slot, cmds));
+                        }
+                    }
+                }
+            }
         }
         emitted
     }
@@ -827,8 +917,20 @@ impl NativePluginHost {
                     &avail_decks,
                 );
                 inst.action.on_config_changed(&mut ctx, row_idx, change);
+                let is_media_dial = inst.action_id == "ballista.media" && slot.starts_with("dial_");
                 let cmds = ctx.commands;
                 let updated = inst.settings.clone();
+                if is_media_dial {
+                    let stale_ts = Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now);
+                    for (other_slot, other_inst) in rt.instances.iter_mut() {
+                        if other_slot != slot
+                            && other_slot.starts_with("dial_")
+                            && other_inst.action_id == "ballista.media"
+                        {
+                            other_inst.last_tick = stale_ts;
+                        }
+                    }
+                }
                 return (cmds, Some(updated));
             }
         }
@@ -924,8 +1026,20 @@ impl NativePluginHost {
                     &avail_decks,
                 );
                 inst.action.on_dial_rotate(&mut ctx, delta);
+                let is_media_dial = inst.action_id == "ballista.media" && slot.starts_with("dial_");
                 let cmds = ctx.commands;
                 let updated = inst.settings.clone();
+                if is_media_dial {
+                    let stale_ts = Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now);
+                    for (other_slot, other_inst) in rt.instances.iter_mut() {
+                        if other_slot != slot
+                            && other_slot.starts_with("dial_")
+                            && other_inst.action_id == "ballista.media"
+                        {
+                            other_inst.last_tick = stale_ts;
+                        }
+                    }
+                }
                 return (cmds, Some(updated));
             }
         }
@@ -959,8 +1073,20 @@ impl NativePluginHost {
                 } else {
                     inst.action.on_dial_release(&mut ctx);
                 }
+                let is_media_dial = inst.action_id == "ballista.media" && slot.starts_with("dial_");
                 let cmds = ctx.commands;
                 let updated = inst.settings.clone();
+                if is_media_dial {
+                    let stale_ts = Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now);
+                    for (other_slot, other_inst) in rt.instances.iter_mut() {
+                        if other_slot != slot
+                            && other_slot.starts_with("dial_")
+                            && other_inst.action_id == "ballista.media"
+                        {
+                            other_inst.last_tick = stale_ts;
+                        }
+                    }
+                }
                 return (cmds, Some(updated));
             }
         }
@@ -992,8 +1118,20 @@ impl NativePluginHost {
                 );
                 inst.action
                     .on_touch_tap(&mut ctx, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
+                let is_media_dial = inst.action_id == "ballista.media" && slot.starts_with("dial_");
                 let cmds = ctx.commands;
                 let updated = inst.settings.clone();
+                if is_media_dial {
+                    let stale_ts = Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(Instant::now);
+                    for (other_slot, other_inst) in rt.instances.iter_mut() {
+                        if other_slot != slot
+                            && other_slot.starts_with("dial_")
+                            && other_inst.action_id == "ballista.media"
+                        {
+                            other_inst.last_tick = stale_ts;
+                        }
+                    }
+                }
                 return (cmds, Some(updated));
             }
         }
@@ -1274,5 +1412,52 @@ mod tests {
         assert!(host.is_title_editable("com_dev_HA", "com_dev_HA::Light", SlotSurface::Key));
         assert!(host.is_title_editable("com_dev_HA", "Light", SlotSurface::Dial));
         assert!(!host.is_title_editable("com_dev_HA", "Light", SlotSurface::Touchscreen));
+    }
+
+    #[test]
+    fn sync_page_settles_stitched_middle_dials_immediately_across_page_switches() {
+        let host = NativePluginHost::new();
+        host.register_plugin(Box::new(crate::plugins::ballista_core::BallistaCorePlugin::new()));
+        let dkey = "TEST_PAGE_SWITCH_STITCH";
+        host.set_available_decks(vec![DeckDeviceInfo {
+            device_key: dkey.into(),
+            display_name: "Stream Deck +".into(),
+            page_names: vec!["Page 1".into(), "Page 2".into()],
+            has_touchscreen: true,
+            grid_rows: 2,
+            grid_cols: 4,
+        }]);
+
+        let mut page1 = Page::new(0);
+        let make_media = || {
+            let mut a = crate::models::KeyAction::new(
+                crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+                "Ballista",
+                "ballista.media",
+                "Media",
+            );
+            a.parameters.insert("stitch_album_backdrop".into(), "true".into());
+            a
+        };
+        page1.dial_actions.insert(1, make_media());
+        page1.dial_actions.insert(2, make_media());
+        let page2 = Page::new(1);
+
+        // Page 1 -> Page 2 -> Page 1 (zero external ticks!)
+        let _ = host.sync_page(dkey, &page1);
+        let _ = host.sync_page(dkey, &page2);
+        let _ = host.sync_page(dkey, &page1);
+
+        // Immediately after returning to Page 1, BOTH middle dials MUST already be stitched!
+        let rows_left = host.config_rows(dkey, "dial_1").expect("dial_1 config rows");
+        let rows_right = host.config_rows(dkey, "dial_2").expect("dial_2 config rows");
+        assert!(
+            rows_left.iter().any(|r| r.row_type == "CalloutRow" && r.title.contains("Left Dial")),
+            "Dial 2 must be stitched as Left Master immediately after page return"
+        );
+        assert!(
+            rows_right.iter().any(|r| r.row_type == "CalloutRow" && r.title.contains("Right Dial")),
+            "Dial 3 must be stitched as Right Partner immediately after page return"
+        );
     }
 }

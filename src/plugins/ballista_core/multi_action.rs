@@ -104,8 +104,13 @@ impl BallistaAction for MultiActionRunner {
         let bw = min_d * 0.50;
         let bh = (min_d * 0.075).clamp(4.0, 8.0);
         let gap = bh * 0.85;
+        let total_h = bh * 3.0 + gap * 2.0;
         let start_x = (w - bw) / 2.0;
-        let start_y = h * 0.24;
+        let start_y = if crate::native_sdk::current_render_has_visible_label() {
+            h * 0.24
+        } else {
+            (h - total_h) / 2.0
+        };
         for i in 0..3 {
             let y = start_y + i as f64 * (bh + gap);
             let alpha = if self.mode_idx == 1 && self.toggle_state == 1 {

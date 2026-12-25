@@ -392,7 +392,11 @@ impl BallistaAction for LauncherAction {
 
         let min_d = w.min(h).max(24.0);
         let cx = w / 2.0;
-        let cy = h * 0.44;
+        let cy = if crate::native_sdk::current_render_has_visible_label() {
+            h * 0.44
+        } else {
+            h * 0.50
+        };
         match self.mode_idx {
             1 => {
                 // Globe emblem for Website URL

@@ -1,6 +1,7 @@
 pub mod asset_picker;
 pub mod canvas;
 pub mod dock;
+pub mod font_picker;
 pub mod header;
 pub mod inspector;
 pub mod plugin_settings;

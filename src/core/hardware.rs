@@ -51,6 +51,93 @@ fn extract_label_lines(text: &str, max_lines: usize) -> Vec<&str> {
         .collect()
 }
 
+/// Normalizes common concatenated style/weight words (e.g. `ExtraBold`, `SemiBold`, `ExtraLight`)
+/// into Pango's canonical descriptor tokens so every installed font face parses faithfully.
+pub fn normalize_font_spec_for_pango(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return "Cantarell Bold".to_string();
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split_whitespace() {
+        let mapped = match tok.to_ascii_lowercase().as_str() {
+            "extrabold" | "ultrabold" => "Ultra-Bold",
+            "semibold" | "demibold" => "Semi-Bold",
+            "extralight" | "ultralight" => "Ultra-Light",
+            "semilight" => "Semi-Light",
+            "ultrablack" | "extrablack" | "ultraheavy" | "extraheavy" => "Ultra-Heavy",
+            _ => tok,
+        };
+        out.push(mapped);
+    }
+    out.join(" ")
+}
+
+/// Builds a `pango::FontDescription` honoring the stored font family, weight, style (italic/oblique),
+/// and stretch. Legacy saved profiles that only stored a bare family name (e.g. `"Cantarell"`)
+/// preserve Ballista's historic bold look, whereas any explicit face (including `"Regular"`,
+/// `"Thin"`, `"Light"`, `"Medium"`, `"SemiBold"`, `"Bold"`, `"ExtraBold"`, `"Italic"`, etc.)
+/// renders in its exact chosen face without forced synthetic bolding.
+pub fn build_pango_font_desc(font_spec: &str, px_size: f64) -> pango::FontDescription {
+    let trimmed = font_spec.trim();
+    if trimmed.is_empty() {
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("Cantarell");
+        desc.set_weight(pango::Weight::Bold);
+        desc.set_absolute_size(px_size * pango::SCALE as f64);
+        return desc;
+    }
+
+    let normalized = normalize_font_spec_for_pango(trimmed);
+    let mut desc = pango::FontDescription::from_string(&normalized);
+    if desc.family().map(|f| f.is_empty()).unwrap_or(true) {
+        desc.set_family("Cantarell");
+    }
+
+    // `FontDescription::from_string` always marks WEIGHT/STYLE/STRETCH as set in Pango
+    // even for bare family strings like `"Cantarell"`. Detect explicit face tokens directly
+    // so legacy bare family names preserve Ballista's historic Bold default while every
+    // explicit face (`Regular`, `Thin`, `Light`, `Medium`, `SemiBold`, `Bold`, `ExtraBold`,
+    // `Black`, `Italic`, `Oblique`, etc.) renders faithfully without forced synthetic bolding.
+    let has_explicit_face = normalized.split_whitespace().any(|tok| {
+        matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "regular"
+                | "normal"
+                | "book"
+                | "roman"
+                | "thin"
+                | "ultra-light"
+                | "extra-light"
+                | "light"
+                | "semi-light"
+                | "demi-light"
+                | "medium"
+                | "semi-bold"
+                | "demi-bold"
+                | "bold"
+                | "ultra-bold"
+                | "extra-bold"
+                | "heavy"
+                | "black"
+                | "ultra-heavy"
+                | "ultra-black"
+                | "extra-black"
+                | "italic"
+                | "oblique"
+                | "condensed"
+                | "expanded"
+        )
+    });
+
+    if !has_explicit_face {
+        desc.set_weight(pango::Weight::Bold);
+    }
+
+    desc.set_absolute_size(px_size * pango::SCALE as f64);
+    desc
+}
+
 /// Renders one label zone (`Top`, `Center`, or `Bottom`) onto a Cairo context.
 /// Supports explicit multi-line breaks (`\n`) with independent horizontal centering per line,
 /// position-aware vertical anchoring (Top downward, Center vertically centered, Bottom upward),
@@ -75,14 +162,7 @@ pub fn draw_single_line_key_label(
     let min_dim = w.min(h).max(24.0);
     let px_size = ((font_size.max(6) as f64) * (min_dim / 86.0)).max(8.0);
 
-    let mut font_desc = pango::FontDescription::new();
-    font_desc.set_family(if font_family.is_empty() {
-        "Cantarell"
-    } else {
-        font_family
-    });
-    font_desc.set_absolute_size(px_size * pango::SCALE as f64);
-    font_desc.set_weight(pango::Weight::Bold);
+    let font_desc = build_pango_font_desc(font_family, px_size);
 
     let mut measured: Vec<(pango::Layout, f64, f64)> = Vec::with_capacity(lines.len());
     for line in &lines {
@@ -222,14 +302,7 @@ fn draw_dial_appearance_labels(
             return;
         }
         let px_size = font_size.max(8) as f64;
-        let mut font_desc = pango::FontDescription::new();
-        font_desc.set_family(if font_family.is_empty() {
-            "Cantarell"
-        } else {
-            font_family
-        });
-        font_desc.set_absolute_size(px_size * pango::SCALE as f64);
-        font_desc.set_weight(pango::Weight::Bold);
+        let font_desc = build_pango_font_desc(font_family, px_size);
 
         let width_pango = ((slot_w - 8.0).max(16.0) as i32) * pango::SCALE;
         let mut measured: Vec<(pango::Layout, f64)> = Vec::with_capacity(lines.len());
@@ -2183,9 +2256,14 @@ impl HardwareManager {
                 .filter(|p| !p.is_empty() && Path::new(p).exists())
                 .is_some();
 
+            let has_visible_lbl = appearance
+                .map(|a| a.has_any_visible_label())
+                .unwrap_or(false);
             let painted_native = if !custom_icon_override {
                 if let Some(host) = native_host {
-                    host.render_slot_visual(device_key, &format!("key_{key_idx}"), &cr, w as f64, h as f64)
+                    crate::native_sdk::with_render_label_visibility(has_visible_lbl, || {
+                        host.render_slot_visual(device_key, &format!("key_{key_idx}"), &cr, w as f64, h as f64)
+                    })
                 } else {
                     false
                 }
@@ -2214,17 +2292,21 @@ impl HardwareManager {
                     }
                 }
                 let scale_pct =
-                    appearance.map(|a| a.icon_scale).unwrap_or(100).clamp(20, 100) as f64 / 100.0;
+                    appearance.map(|a| a.icon_scale).unwrap_or(100).clamp(20, 200) as f64 / 100.0;
                 let icon_max = ((min_dim as f64 * scale_pct) as i32).max(12);
 
                 if let Some(pixbuf) = load_icon(icon_path, icon_name, icon_max) {
                     let icon_w = pixbuf.width() as f64;
                     let icon_h = pixbuf.height() as f64;
-                    let icon_x = ((w as f64 - icon_w) / 2.0).max(0.0);
-                    let icon_y = ((h as f64 - icon_h) / 2.0).max(0.0);
+                    let icon_x = (w as f64 - icon_w) / 2.0;
+                    let icon_y = (h as f64 - icon_h) / 2.0;
 
+                    let _ = cr.save();
+                    cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                    cr.clip();
                     cr.set_source_pixbuf(&pixbuf, icon_x, icon_y);
                     let _ = cr.paint();
+                    let _ = cr.restore();
                 }
             }
         }
@@ -2629,13 +2711,16 @@ impl HardwareManager {
                     cr.rectangle(slot_x, 0.0, slot_w, height);
                     cr.clip();
                     cr.translate(slot_x, 0.0);
-                    let painted = host.render_slot_visual(
-                        device_key,
-                        &format!("dial_{i}"),
-                        cr,
-                        slot_w,
-                        height,
-                    );
+                    let has_visible_lbl = allow_any_labels && app.has_any_visible_label();
+                    let painted = crate::native_sdk::with_render_label_visibility(has_visible_lbl, || {
+                        host.render_slot_visual(
+                            device_key,
+                            &format!("dial_{i}"),
+                            cr,
+                            slot_w,
+                            height,
+                        )
+                    });
                     let _ = cr.restore();
                     if painted {
                         if allow_custom_title {
@@ -2649,7 +2734,7 @@ impl HardwareManager {
             let mut has_card_icon = false;
             if let Some(ref path) = app.icon_path {
                 if Path::new(path).exists() {
-                    let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
+                    let scale_pct = (app.icon_scale.clamp(20, 200) as f64) / 100.0;
                     let is_svg = path.to_lowercase().ends_with(".svg");
 
                     let loaded_pb: Option<(gdk_pixbuf::Pixbuf, bool)> = if is_svg {
@@ -2712,8 +2797,12 @@ impl HardwareManager {
                         } else {
                             8.0
                         };
+                        let _ = cr.save();
+                        cr.rectangle(slot_x, 0.0, slot_w, height);
+                        cr.clip();
                         cr.set_source_pixbuf(&pixbuf, px, py);
                         let _ = cr.paint();
+                        let _ = cr.restore();
                     }
                 }
             }
@@ -2950,10 +3039,8 @@ impl HardwareManager {
                         let app = action.active_appearance();
                         if app.show_title && !app.title.is_empty() {
                             let layout = pc::create_layout(&cr);
-                            let mut font_desc = pango::FontDescription::new();
-                            font_desc.set_family(&app.font_family);
+                            let mut font_desc = build_pango_font_desc(&app.font_family, 15.0);
                             font_desc.set_size(15 * pango::SCALE);
-                            font_desc.set_weight(pango::Weight::Bold);
                             layout.set_font_description(Some(&font_desc));
                             layout.set_text(&app.title);
                             layout.set_alignment(pango::Alignment::Center);
@@ -4125,9 +4212,14 @@ impl HardwareManager {
                 .filter(|p| !p.is_empty() && Path::new(p).exists())
                 .is_some();
 
+            let has_visible_lbl = appearance
+                .map(|a| a.has_any_visible_label())
+                .unwrap_or(false);
             let painted_native = if !custom_icon_override {
                 if let Some(host) = native_host {
-                    host.render_slot_visual(device_key, &format!("key_{key_idx}"), &cr, w as f64, h as f64)
+                    crate::native_sdk::with_render_label_visibility(has_visible_lbl, || {
+                        host.render_slot_visual(device_key, &format!("key_{key_idx}"), &cr, w as f64, h as f64)
+                    })
                 } else {
                     false
                 }
@@ -4147,15 +4239,19 @@ impl HardwareManager {
                     }
                 }
                 let scale_pct =
-                    appearance.map(|a| a.icon_scale).unwrap_or(100).clamp(20, 100) as f64 / 100.0;
+                    appearance.map(|a| a.icon_scale).unwrap_or(100).clamp(20, 200) as f64 / 100.0;
                 let icon_max = ((min_dim as f64 * scale_pct) as i32).max(12);
                 if let Some(pixbuf) = load_icon(icon_path, icon_name, icon_max) {
                     let icon_w = pixbuf.width() as f64;
                     let icon_h = pixbuf.height() as f64;
-                    let icon_x = ((w as f64 - icon_w) / 2.0).max(0.0);
-                    let icon_y = ((h as f64 - icon_h) / 2.0).max(0.0);
+                    let icon_x = (w as f64 - icon_w) / 2.0;
+                    let icon_y = (h as f64 - icon_h) / 2.0;
+                    let _ = cr.save();
+                    cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                    cr.clip();
                     cr.set_source_pixbuf(&pixbuf, icon_x, icon_y);
                     let _ = cr.paint();
+                    let _ = cr.restore();
                     drew_anything = true;
                 }
             }
@@ -4443,10 +4539,8 @@ impl HardwareManager {
         {
             let cr = Context::new(&surface).ok()?;
             let layout = pc::create_layout(&cr);
-            let mut font_desc = pango::FontDescription::new();
-            font_desc.set_family(&app.font_family);
+            let mut font_desc = build_pango_font_desc(&app.font_family, 15.0);
             font_desc.set_size(15 * pango::SCALE);
-            font_desc.set_weight(pango::Weight::Bold);
             layout.set_font_description(Some(&font_desc));
             layout.set_text(&app.title);
             layout.set_alignment(pango::Alignment::Center);
@@ -7094,5 +7188,35 @@ mod tests {
         let p3 = decoded.get_pixel(700, 50).0;
         assert!(p0[0] < 15 && p0[1] < 15 && p0[2] < 15, "unassigned dial 0 should be dark, got {p0:?}");
         assert!(p3[1] > 200 && p3[2] > 190, "live SetFrame dial 3 must be preserved on hardware strip, got {p3:?}");
+    }
+
+    #[test]
+    fn build_pango_font_desc_preserves_weight_style_and_legacy_bold_fallback() {
+        let legacy = build_pango_font_desc("Cantarell", 12.0);
+        assert_eq!(legacy.family().as_deref(), Some("Cantarell"));
+        assert_eq!(legacy.weight(), pango::Weight::Bold);
+        assert_eq!(legacy.style(), pango::Style::Normal);
+
+        let reg = build_pango_font_desc("Cantarell Regular", 12.0);
+        assert_eq!(reg.family().as_deref(), Some("Cantarell"));
+        assert_eq!(reg.weight(), pango::Weight::Normal);
+
+        let bangers = build_pango_font_desc("Bangers Regular", 12.0);
+        assert_eq!(bangers.family().as_deref(), Some("Bangers"));
+        assert_eq!(bangers.weight(), pango::Weight::Normal);
+
+        let xbold = build_pango_font_desc("Adwaita Sans ExtraBold", 12.0);
+        assert_eq!(xbold.family().as_deref(), Some("Adwaita Sans"));
+        assert_eq!(xbold.weight(), pango::Weight::Ultrabold);
+
+        let italic = build_pango_font_desc("Adwaita Sans Italic", 12.0);
+        assert_eq!(italic.family().as_deref(), Some("Adwaita Sans"));
+        assert_eq!(italic.style(), pango::Style::Italic);
+        assert_eq!(italic.weight(), pango::Weight::Normal);
+
+        let bold_italic = build_pango_font_desc("Cantarell Bold Italic", 12.0);
+        assert_eq!(bold_italic.family().as_deref(), Some("Cantarell"));
+        assert_eq!(bold_italic.weight(), pango::Weight::Bold);
+        assert_eq!(bold_italic.style(), pango::Style::Italic);
     }
 }

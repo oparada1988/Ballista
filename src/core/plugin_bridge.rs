@@ -409,6 +409,8 @@ pub enum BridgeEvent {
         #[serde(default)]
         title: String,
     },
+    #[serde(rename = "select_slot")]
+    SelectSlot { slot: String },
     #[serde(rename = "select_icon_theme")]
     SelectIconTheme {
         plugin_id: String,
@@ -479,7 +481,8 @@ fn bridge_event_slot(event: &BridgeEvent) -> Option<&str> {
         | BridgeEvent::SetBackgroundColor { slot, .. }
         | BridgeEvent::ActionConfigRows { slot, .. }
         | BridgeEvent::ShowError { slot, .. }
-        | BridgeEvent::HideError { slot, .. } => Some(slot.as_str()),
+        | BridgeEvent::HideError { slot, .. }
+        | BridgeEvent::SelectSlot { slot } => Some(slot.as_str()),
         _ => None,
     }
 }

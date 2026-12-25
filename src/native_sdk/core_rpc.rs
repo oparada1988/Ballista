@@ -55,6 +55,10 @@ pub enum CoreSlotEvent {
     ButtonClicked { row_idx: usize },
 }
 
+fn default_has_visible_label() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CoreRpcRequest {
@@ -82,6 +86,8 @@ pub enum CoreRpcRequest {
         width: i32,
         height: i32,
         surface: SlotSurface,
+        #[serde(default = "default_has_visible_label")]
+        has_visible_label: bool,
     },
 }
 
@@ -470,7 +476,7 @@ struct ExternalCoreAction {
     /// Per-size cached render entry `(visual_gen, painted, argb32_bytes)` so UI and HW
     /// resolutions each re-render strictly once per visual update and retain fallback
     /// bitmaps across transient RPC errors.
-    frame_cache: Mutex<HashMap<(i32, i32, SlotSurface), (u64, bool, Option<Vec<u8>>)>>,
+    frame_cache: Mutex<HashMap<(i32, i32, SlotSurface, bool), (u64, bool, Option<Vec<u8>>)>>,
     visual_gen: AtomicU64,
 }
 
@@ -723,7 +729,8 @@ impl BallistaAction for ExternalCoreAction {
     ) -> bool {
         let iw = (w.round() as i32).clamp(16, 1600);
         let ih = (h.round() as i32).clamp(16, 1600);
-        let cache_key = (iw, ih, surface);
+        let has_visible_label = crate::native_sdk::current_render_has_visible_label();
+        let cache_key = (iw, ih, surface, has_visible_label);
         let cur_gen = self.visual_gen.load(Ordering::Acquire);
 
         if let Some((cached_gen, painted, bytes_opt)) =
@@ -744,6 +751,7 @@ impl BallistaAction for ExternalCoreAction {
             width: iw,
             height: ih,
             surface,
+            has_visible_label,
         };
         match self.client.call(&req) {
             Ok(CoreRpcResponse::Rendered {
@@ -764,7 +772,7 @@ impl BallistaAction for ExternalCoreAction {
                     self.frame_cache
                         .lock()
                         .unwrap()
-                        .insert((width, height, surface), (cur_gen, true, Some(bytes)));
+                        .insert((width, height, surface, has_visible_label), (cur_gen, true, Some(bytes)));
                     return ok;
                 }
             }

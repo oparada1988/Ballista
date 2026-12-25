@@ -2270,8 +2270,10 @@ impl MainWindow {
                                 None
                             };
                             if let Some(nt) = next_target {
-                                if let InspectorTarget::Key(k) = nt {
-                                    can_sel.select_key(k);
+                                match nt {
+                                    InspectorTarget::Key(k) => can_sel.select_key(k),
+                                    InspectorTarget::Dial(d) => can_sel.select_dial_and_touch(d),
+                                    InspectorTarget::Touchscreen => {}
                                 }
                                 insp_sel.set_target(nt);
                                 let prof = prof_sel.borrow();
@@ -4941,6 +4943,49 @@ impl MainWindow {
                                 .unwrap_or(true);
                             if matches_gui {
                                 canvas_bridge.set_highlighted_dials(&dials);
+                            }
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::SelectSlot { slot } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let matches_gui_dev = opt_dkey
+                                .map(|dk| dk == active_gui_key)
+                                .unwrap_or(true);
+                            if matches_gui_dev && win_bridge.is_visible() && win_bridge.is_mapped() {
+                                let next_target = if let Some(k) = base_slot
+                                    .strip_prefix("key_")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                {
+                                    Some(InspectorTarget::Key(k))
+                                } else if let Some(d) = base_slot
+                                    .strip_prefix("dial_")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                {
+                                    Some(InspectorTarget::Dial(d))
+                                } else if base_slot == "touchscreen" {
+                                    Some(InspectorTarget::Touchscreen)
+                                } else {
+                                    None
+                                };
+                                if let Some(nt) = next_target {
+                                    let can_sel = canvas_bridge.clone();
+                                    let insp_sel = insp_bridge.clone();
+                                    let prof_sel = prof_bridge.clone();
+                                    glib::idle_add_local_once(move || {
+                                        match nt {
+                                            InspectorTarget::Key(k) => can_sel.select_key(k),
+                                            InspectorTarget::Dial(d) => can_sel.select_dial_and_touch(d),
+                                            InspectorTarget::Touchscreen => {}
+                                        }
+                                        insp_sel.set_target(nt);
+                                        let prof = prof_sel.borrow();
+                                        insp_sel.set_key_action(get_target_ref(&prof, nt));
+                                    });
+                                }
                             }
                         }
                         crate::core::plugin_bridge::BridgeEvent::RequestFilePicker {
@@ -7845,45 +7890,33 @@ impl MainWindow {
         let act_font = active_device_idx.clone();
         let persist_font = persist_profiles.clone();
 
-        inspector.font_dialog_button.connect_font_desc_notify(move |fdb| {
+        inspector.font_picker_btn.connect_font_changed(move |font_spec| {
             if insp_font.is_updating.get() {
                 return;
             }
             let target = *insp_font.current_target.borrow();
             let st = insp_font.selected_state_idx.get();
             let pos = insp_font.selected_label_pos.get();
-            if let Some(desc) = fdb.font_desc() {
-                let fam = desc.family().map(|s| s.to_string()).unwrap_or_else(|| "Cantarell".into());
-                let raw_sz = desc.size() / pango::SCALE;
-                let mut updated_app: Option<KeyAppearance> = None;
-                let mut final_sz = 11u32;
-                {
-                    let mut prof = prof_font.borrow_mut();
-                    if let Some(page) = prof.current_page_mut() {
-                        mutate_target_appearance(page, target, st, |app| {
-                            final_sz = if raw_sz >= 6 {
-                                raw_sz as u32
-                            } else {
-                                app.resolved_slot(pos).font_size
-                            };
-                            app.set_slot_font(pos, fam.clone(), final_sz);
-                            updated_app = Some(app.clone());
-                        });
-                    }
+            let mut updated_app: Option<KeyAppearance> = None;
+            {
+                let mut prof = prof_font.borrow_mut();
+                if let Some(page) = prof.current_page_mut() {
+                    mutate_target_appearance(page, target, st, |app| {
+                        let cur_sz = app.resolved_slot(pos).font_size.max(6);
+                        app.set_slot_font(pos, font_spec.clone(), cur_sz);
+                        updated_app = Some(app.clone());
+                    });
                 }
-                persist_font();
-                insp_font.is_updating.set(true);
-                insp_font.font_size_spin.set_value(final_sz as f64);
-                insp_font.is_updating.set(false);
-                if let Some(ref app_snap) = updated_app {
-                    insp_font.refresh_preview_labels(Some(app_snap), true);
-                }
-
-                let prof = prof_font.borrow();
-                canvas_font.render_profile_page(&prof);
-                drop(prof);
-                Self::sync_hardware_target(&devs_font, *act_font.borrow(), &hw_font, &prof_font.borrow(), target);
             }
+            persist_font();
+            if let Some(ref app_snap) = updated_app {
+                insp_font.refresh_preview_labels(Some(app_snap), true);
+            }
+
+            let prof = prof_font.borrow();
+            canvas_font.render_profile_page(&prof);
+            drop(prof);
+            Self::sync_hardware_target(&devs_font, *act_font.borrow(), &hw_font, &prof_font.borrow(), target);
         });
 
         // 3. Font Size Stepper (Per-Position)

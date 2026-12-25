@@ -937,7 +937,7 @@ impl BallistaAction for DeckControlAction {
         } else {
             (min_d * 0.32).clamp(13.0, 36.0)
         };
-        let g_y = if self.mode_idx == 2 {
+        let g_y = if self.mode_idx == 2 || !crate::native_sdk::current_render_has_visible_label() {
             h * 0.50 - g_sz * 0.58
         } else {
             h * 0.40 - g_sz * 0.56

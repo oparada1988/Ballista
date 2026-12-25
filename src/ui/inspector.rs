@@ -1,11 +1,11 @@
 use crate::core::{ActionSettingType, InstalledApp, PluginManager};
 use crate::models::{KeyAction, TextVerticalAlign};
+use crate::ui::font_picker::FontPickerButton;
 use adw::prelude::*;
 use gtk::gdk::RGBA;
 use gtk::{
-    Box, Button, CenterBox, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry,
-    FontDialog, FontDialogButton, Label, Orientation, Overlay, Picture, SpinButton, Stack,
-    StringList, Switch,
+    Box, Button, CenterBox, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry, Label,
+    Orientation, Overlay, Picture, SpinButton, Stack, StringList, Switch,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -423,7 +423,7 @@ pub struct PropertyInspector {
     pub tab_action_btn: Button,
     pub title_entry: gtk::TextView,
     pub title_toggle_btn: Button,
-    pub font_dialog_button: FontDialogButton,
+    pub font_picker_btn: FontPickerButton,
     pub font_size_spin: SpinButton,
     pub btn_color_caption: Label,
     pub btn_color_picker: ColorDialogButton,
@@ -504,6 +504,7 @@ pub struct PropertyInspector {
     pub rendered_live_slot: Rc<RefCell<Option<String>>>,
     pub rendered_live_rows: Rc<RefCell<Vec<crate::core::plugin_bridge::BridgeConfigRow>>>,
     pub rendered_live_widgets: Rc<RefCell<Vec<gtk::Widget>>>,
+    pub rendered_font_pickers: Rc<RefCell<std::collections::HashMap<usize, FontPickerButton>>>,
     pub is_live_syncing: Rc<Cell<bool>>,
     pub preview_css_provider: gtk::CssProvider,
     pub last_preview_css: Rc<RefCell<String>>,
@@ -716,6 +717,9 @@ impl PropertyInspector {
         let preview_native_da = gtk::DrawingArea::new();
         preview_native_da.set_hexpand(true);
         preview_native_da.set_vexpand(true);
+        let preview_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>> =
+            Rc::new(RefCell::new(None));
+
         preview_native_da.set_halign(gtk::Align::Fill);
         preview_native_da.set_valign(gtk::Align::Fill);
         preview_native_da.set_visible(false);
@@ -724,6 +728,7 @@ impl PropertyInspector {
             let nh_prev = native_host.clone();
             let dkey_prev = active_device_key.clone();
             let tgt_prev = current_target_rc.clone();
+            let lbl_st_prev = preview_label_state.clone();
             preview_native_da.set_draw_func(move |_area, cr, width, height| {
                 if width <= 0 || height <= 0 {
                     return;
@@ -733,9 +738,18 @@ impl PropertyInspector {
                     InspectorTarget::Dial(d) => format!("dial_{d}"),
                     InspectorTarget::Touchscreen => "touchscreen".to_string(),
                 };
+                let has_lbl = lbl_st_prev
+                    .borrow()
+                    .as_ref()
+                    .map(|(app, allow_c)| {
+                        (*allow_c || app.has_plugin_labels()) && app.has_any_visible_label()
+                    })
+                    .unwrap_or(false);
                 if let Some(ref host) = *nh_prev.borrow() {
                     let dkey = dkey_prev.borrow();
-                    let _ = host.render_slot_visual(&dkey, &slot, cr, width as f64, height as f64);
+                    let _ = crate::native_sdk::with_render_label_visibility(has_lbl, || {
+                        host.render_slot_visual(&dkey, &slot, cr, width as f64, height as f64)
+                    });
                 }
             });
         }
@@ -750,8 +764,6 @@ impl PropertyInspector {
         preview_icon.set_visible(false);
         preview_icon.set_can_target(false);
 
-        let preview_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>> =
-            Rc::new(RefCell::new(None));
         let preview_label_da = gtk::DrawingArea::new();
         preview_label_da.set_hexpand(true);
         preview_label_da.set_vexpand(true);
@@ -918,10 +930,7 @@ impl PropertyInspector {
         let font_controls_box = Box::new(Orientation::Horizontal, 6);
         font_controls_box.set_hexpand(true);
 
-        let font_dialog = FontDialog::builder().title("Select Key Font").build();
-        let font_dialog_button = FontDialogButton::new(Some(font_dialog));
-        font_dialog_button.set_level(gtk::FontLevel::Face);
-        font_dialog_button.set_hexpand(true);
+        let font_picker_btn = FontPickerButton::new("Select Key Font");
 
         let font_size_spin = SpinButton::with_range(6.0, 48.0, 1.0);
         font_size_spin.set_value(11.0);
@@ -932,7 +941,7 @@ impl PropertyInspector {
         text_color_picker.set_rgba(&RGBA::new(1.0, 1.0, 1.0, 1.0));
         text_color_picker.set_tooltip_text(Some("Text Color"));
 
-        font_controls_box.append(&font_dialog_button);
+        font_controls_box.append(font_picker_btn.widget());
         font_controls_box.append(&font_size_spin);
         font_controls_box.append(&text_color_picker);
 
@@ -999,7 +1008,7 @@ impl PropertyInspector {
         icon_row.append(&clear_icon_btn);
         appearance_box.append(&icon_row);
 
-        // 7. Icon Scale Row (20% - 100%)
+        // 7. Icon Scale Row (20% - 200%)
         let scale_row = Box::new(Orientation::Horizontal, 10);
         scale_row.set_hexpand(true);
         let scale_caption = Label::new(Some("Icon Scale:"));
@@ -1007,9 +1016,9 @@ impl PropertyInspector {
         scale_caption.set_wrap(true);
         scale_caption.set_xalign(0.0);
 
-        let icon_scale_spin = SpinButton::with_range(20.0, 100.0, 5.0);
+        let icon_scale_spin = SpinButton::with_range(20.0, 200.0, 5.0);
         icon_scale_spin.set_value(100.0);
-        icon_scale_spin.set_tooltip_text(Some("Icon / Wallpaper scale percentage (20% to 100%)"));
+        icon_scale_spin.set_tooltip_text(Some("Icon / Wallpaper scale percentage (20% to 200%)"));
 
         scale_row.append(&scale_caption);
         scale_row.append(&icon_scale_spin);
@@ -1242,7 +1251,7 @@ impl PropertyInspector {
             tab_action_btn,
             title_entry,
             title_toggle_btn,
-            font_dialog_button,
+            font_picker_btn,
             font_size_spin,
             btn_color_caption,
             btn_color_picker,
@@ -1315,6 +1324,7 @@ impl PropertyInspector {
             rendered_live_slot: Rc::new(RefCell::new(None)),
             rendered_live_rows: Rc::new(RefCell::new(Vec::new())),
             rendered_live_widgets: Rc::new(RefCell::new(Vec::new())),
+            rendered_font_pickers: Rc::new(RefCell::new(std::collections::HashMap::new())),
             is_live_syncing: Rc::new(Cell::new(false)),
             preview_css_provider,
             last_preview_css: Rc::new(RefCell::new(String::new())),
@@ -1468,13 +1478,11 @@ impl PropertyInspector {
         }
 
         let fam = if slot.font_family.is_empty() {
-            "Cantarell"
+            "Cantarell Bold"
         } else {
             slot.font_family.as_str()
         };
-        let font_desc_str = format!("{fam} {}", slot.font_size.max(6));
-        self.font_dialog_button
-            .set_font_desc(&pango::FontDescription::from_string(&font_desc_str));
+        self.font_picker_btn.set_font_spec(fam);
         self.font_size_spin.set_value(slot.font_size.max(6) as f64);
         self.text_color_picker
             .set_rgba(&hex_to_rgba(&slot.text_color));
@@ -1500,6 +1508,9 @@ impl PropertyInspector {
         self.preview_label_da.set_visible(should_show);
         if should_show {
             self.preview_label_da.queue_draw();
+        }
+        if self.preview_native_da.is_visible() {
+            self.preview_native_da.queue_draw();
         }
     }
 
@@ -1694,6 +1705,7 @@ impl PropertyInspector {
                 *self.rendered_live_slot.borrow_mut() = None;
                 self.rendered_live_rows.borrow_mut().clear();
                 self.rendered_live_widgets.borrow_mut().clear();
+self.rendered_font_pickers.borrow_mut().clear();
 
                 // Select current application in dropdown
                 if let Some(did) = act.parameters.get("desktop_id") {
@@ -1778,6 +1790,7 @@ impl PropertyInspector {
                     *self.rendered_live_slot.borrow_mut() = None;
                     self.rendered_live_rows.borrow_mut().clear();
                     self.rendered_live_widgets.borrow_mut().clear();
+self.rendered_font_pickers.borrow_mut().clear();
                     // Trigger live config row fetch from compatibility bridge / native plugin host
                     if let Some(pm) = pm_rc_opt.as_ref().and_then(|r| r.try_borrow().ok()) {
                         let scoped_slot = if active_dkey.is_empty() {
@@ -2059,21 +2072,22 @@ impl PropertyInspector {
                 src.remove();
             }
 
-            // Update Preview tile with strictly bounded texture scaling (2:1 for dials, 1:1 for keys)
-            let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
+            // Update Preview tile with bounded texture scaling (2:1 for dials, 1:1 for keys; 20%–200%)
+            let clamped_scale = app.icon_scale.clamp(20, 200);
+            let scale_pct = (clamped_scale as f64) / 100.0;
             let (base_w, base_h, radius) = match target {
                 InspectorTarget::Touchscreen => (158, 22, 6.0),
                 InspectorTarget::Dial(_) => (158, 78, 8.0),
                 InspectorTarget::Key(_) => (78, 78, 10.0),
             };
-            let icon_w = ((base_w as f64 * scale_pct) as i32).max(12);
-            let icon_h = ((base_h as f64 * scale_pct) as i32).max(12);
-            let pad_x = if app.icon_scale < 100 {
+            let icon_w = ((base_w as f64 * scale_pct.min(1.0)) as i32).max(12);
+            let icon_h = ((base_h as f64 * scale_pct.min(1.0)) as i32).max(12);
+            let pad_x = if clamped_scale < 100 {
                 ((base_w as f64 * (1.0 - scale_pct)) / 2.0).round() as i32
             } else {
                 0
             };
-            let pad_y = if app.icon_scale < 100 {
+            let pad_y = if clamped_scale < 100 {
                 ((base_h as f64 * (1.0 - scale_pct)) / 2.0).round() as i32
             } else {
                 0
@@ -2136,7 +2150,7 @@ impl PropertyInspector {
                     self.preview_icon.set_overflow(gtk::Overflow::Hidden);
                     self.preview_icon.set_paintable(Some(&live_tex));
                     self.preview_icon.set_visible(true);
-                } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+                } else if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(None, icon_name, base_w, base_h, clamped_scale, radius) {
                     self.preview_icon.set_paintable(Some(&paintable));
                     self.preview_icon.set_visible(true);
                 } else {
@@ -2215,13 +2229,13 @@ impl PropertyInspector {
                                 let _ = sender.send_blocking(raw_frames);
                             }
                         });
-                    } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(Some(icon), icon_name, icon_w, icon_h, radius) {
+                    } else if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(Some(icon), icon_name, base_w, base_h, clamped_scale, radius) {
                         self.preview_icon.set_paintable(Some(&paintable));
                     } else {
                         self.preview_icon.set_filename(Some(icon));
                     }
                     self.preview_icon.set_visible(true);
-                } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+                } else if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(None, icon_name, base_w, base_h, clamped_scale, radius) {
                     self.preview_icon.set_paintable(Some(&paintable));
                     self.preview_icon.set_visible(true);
                 } else {
@@ -2243,6 +2257,7 @@ impl PropertyInspector {
             *self.rendered_live_slot.borrow_mut() = None;
             self.rendered_live_rows.borrow_mut().clear();
             self.rendered_live_widgets.borrow_mut().clear();
+self.rendered_font_pickers.borrow_mut().clear();
             let target = *self.current_target.borrow();
             self.preview_tile.remove_css_class("inspector-key-tile");
             self.preview_tile.remove_css_class("inspector-dial-tile");
@@ -2347,14 +2362,29 @@ impl PropertyInspector {
         }
         self.apply_preview_bg_color(app.bg_color.as_deref());
 
-        let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
+        let clamped_scale = app.icon_scale.clamp(20, 200);
+        let scale_pct = (clamped_scale as f64) / 100.0;
         let (base_w, base_h, radius) = match target {
             InspectorTarget::Touchscreen => (160, 24, 6.0),
             InspectorTarget::Dial(_) => (160, 80, 8.0),
             InspectorTarget::Key(_) => (80, 80, 10.0),
         };
-        let icon_w = ((base_w as f64 * scale_pct) as i32).max(12);
-        let icon_h = ((base_h as f64 * scale_pct) as i32).max(12);
+        let pad_x = if clamped_scale < 100 {
+            ((base_w as f64 * (1.0 - scale_pct)) / 2.0).round() as i32
+        } else {
+            0
+        };
+        let pad_y = if clamped_scale < 100 {
+            ((base_h as f64 * (1.0 - scale_pct)) / 2.0).round() as i32
+        } else {
+            0
+        };
+        self.preview_icon.set_margin_start(pad_x);
+        self.preview_icon.set_margin_end(pad_x);
+        self.preview_icon.set_margin_top(pad_y);
+        self.preview_icon.set_margin_bottom(pad_y);
+        self.preview_icon.set_size_request(-1, -1);
+
         let icon_path = app.icon_path.as_deref();
         let icon_name = act.parameters.get("icon_name").map(|s| s.as_str());
 
@@ -2384,20 +2414,20 @@ impl PropertyInspector {
                 self.preview_icon.set_overflow(gtk::Overflow::Hidden);
                 self.preview_icon.set_paintable(Some(&live_tex));
                 self.preview_icon.set_visible(true);
-            } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+            } else if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(None, icon_name, base_w, base_h, clamped_scale, radius) {
                 self.preview_icon.set_paintable(Some(&paintable));
                 self.preview_icon.set_visible(true);
             } else {
                 self.preview_icon.set_visible(false);
             }
         } else if let Some(icon) = icon_path.filter(|p| !p.is_empty() && std::path::Path::new(p).exists()) {
-            if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(Some(icon), icon_name, icon_w, icon_h, radius) {
+            if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(Some(icon), icon_name, base_w, base_h, clamped_scale, radius) {
                 self.preview_icon.set_paintable(Some(&paintable));
             } else {
                 self.preview_icon.set_filename(Some(icon));
             }
             self.preview_icon.set_visible(true);
-        } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+        } else if let Some(paintable) = crate::ui::canvas::lookup_scaled_icon_paintable(None, icon_name, base_w, base_h, clamped_scale, radius) {
             self.preview_icon.set_paintable(Some(&paintable));
             self.preview_icon.set_visible(true);
         } else {
@@ -2455,6 +2485,7 @@ impl PropertyInspector {
             *self.rendered_live_slot.borrow_mut() = Some(slot.to_string());
             self.rendered_live_rows.borrow_mut().clear();
             self.rendered_live_widgets.borrow_mut().clear();
+self.rendered_font_pickers.borrow_mut().clear();
             self.dynamic_settings_box.set_visible(false);
             // If plugin returned an informational ActionRow, display its title & subtitle cleanly
             if let Some(info_row) = visible_rows.first() {
@@ -2607,13 +2638,12 @@ impl PropertyInspector {
                         }
                     }
                     "FontRow" => {
-                        if let Some(fb) = widget.downcast_ref::<FontDialogButton>() {
+                        if let Some(fp) = self.rendered_font_pickers.borrow().get(&row.index) {
                             if prev.text != row.text && !row.text.is_empty() {
-                                let fd = pango::FontDescription::from_string(&row.text);
-                                fb.set_font_desc(&fd);
+                                fp.set_font_spec(&row.text);
                             }
                             if is_inline {
-                                fb.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                                fp.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
                             } else {
                                 patch_row_subtitle(widget, &row.subtitle);
                             }
@@ -2670,6 +2700,7 @@ impl PropertyInspector {
             self.dynamic_settings_box.remove(&child);
         }
         self.rendered_live_widgets.borrow_mut().clear();
+self.rendered_font_pickers.borrow_mut().clear();
 
         self.action_info_box.set_visible(false);
         self.is_live_syncing.set(true);
@@ -3119,49 +3150,36 @@ impl PropertyInspector {
                     }
                 }
                 "FontRow" => {
-                    let fd_dialog = FontDialog::builder().title("Select Font").build();
-                    let font_btn = FontDialogButton::new(Some(fd_dialog));
-                    let has_inline_size = visible_rows
-                        .get(vis_idx + 1)
-                        .zip(inline_flags.get(vis_idx + 1))
-                        .map(|(next_row, &next_inline)| next_inline && next_row.row_type == "SpinRow")
-                        .unwrap_or(false);
-                    if has_inline_size {
-                        font_btn.set_level(gtk::FontLevel::Face);
-                    }
-                    let init_desc = if row.text.trim().is_empty() {
-                        pango::FontDescription::from_string(if has_inline_size {
-                            "Cantarell Bold"
-                        } else {
-                            "Cantarell Bold 14"
-                        })
+                    let font_picker = FontPickerButton::new("Select Font");
+                    let init_spec = if row.text.trim().is_empty() {
+                        "Cantarell Bold"
                     } else {
-                        pango::FontDescription::from_string(&row.text)
+                        row.text.trim()
                     };
-                    font_btn.set_font_desc(&init_desc);
-                    font_btn.set_use_font(false);
-                    font_btn.set_use_size(false);
-                    font_btn.set_sensitive(row.sensitive);
-                    font_btn.set_hexpand(true);
+                    font_picker.set_font_spec(init_spec);
+                    font_picker.set_sensitive(row.sensitive);
                     if is_inline && !row.subtitle.is_empty() {
-                        font_btn.set_tooltip_text(Some(&row.subtitle));
+                        font_picker.set_tooltip_text(Some(&row.subtitle));
                     }
 
                     let on_row_changed = self.on_config_row_changed.clone();
-                    font_btn.connect_font_desc_notify(move |fb| {
+                    font_picker.connect_font_changed(move |val| {
                         if sync_flag.get() {
                             return;
                         }
-                        if let Some(desc) = fb.font_desc() {
-                            let val = desc.to_string();
-                            if let Some(ref cb) = *on_row_changed.borrow() {
-                                cb(slot_clone.clone(), row_idx, None, None, Some(val), None, None);
-                            }
+                        if let Some(ref cb) = *on_row_changed.borrow() {
+                            cb(slot_clone.clone(), row_idx, None, None, Some(val), None, None);
                         }
                     });
 
-                    row_box.append(&font_btn);
-                    self.rendered_live_widgets.borrow_mut().push(font_btn.upcast());
+                    let btn_widget = font_picker.widget().clone();
+                    row_box.append(&btn_widget);
+                    self.rendered_font_pickers
+                        .borrow_mut()
+                        .insert(row.index, font_picker);
+                    self.rendered_live_widgets
+                        .borrow_mut()
+                        .push(btn_widget.upcast());
 
                     if !is_inline {
                         subtitle_below = Some(make_row_subtitle_label(&row.subtitle));

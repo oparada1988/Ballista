@@ -285,11 +285,16 @@ impl BallistaAction for RunCommandAction {
 
         // Crisp terminal prompt glyph `>_`
         let glyph_sz = (min_d * 0.34).clamp(14.0, 38.0);
+        let y_frac = if crate::native_sdk::current_render_has_visible_label() {
+            0.43
+        } else {
+            0.50
+        };
         draw_cairo_text(
             cr,
             ">_",
             4.0,
-            h * 0.43 - glyph_sz * 0.62,
+            h * y_frac - glyph_sz * 0.62,
             glyph_sz,
             (0.659, 0.400, 1.0), // #a866ff
             true,

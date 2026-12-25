@@ -1,5 +1,21 @@
 # Changelogs
 
+## 0.5.2
+- **Searchable Font Picker & Full Font Weight / Style Fidelity**:
+  - Replaced GTK4's `FontDialogButton` with a fast, searchable virtualized Font Picker backed by a cached PangoCairo font scan so every installed system font family and face loads immediately and stays visible while filtering.
+  - Preserved full Pango font specifications (family, weight, and style) across the canvas, Inspector preview, and physical Stream Deck hardware while maintaining legacy Bold fallback for bare font names.
+- **Icon Scaling Up to 200% & Automatic Icon Centering**:
+  - Expanded Appearance **Icon Scale** to `20%–200%` with smooth center-cropped zooming across both the canvas and physical hardware.
+  - Automatically centers icons when action labels are hidden across built-in Core actions (`Multi-Action`, `Launcher`, `Hotkey & Text`, `Folder`, `Run Command`, `Deck Control`) and passes label visibility over `Ballista Core` RPC.
+- **Volume Control Enhancements (Auto-Stitch, Transparency & Key Modes)**:
+  - Fixed 3-stacked vertical `1×2` auto-stitching with sticky pair preservation and added an **`Auto-Stitch 1×2 Slider`** toggle.
+  - Added dedicated **`Volume Up (+)`** and **`Volume Down (-)`** key modes, a **`Large Radial (Value Inside)`** key gauge style, **`Show Device Name`** / **`Show Volume Value`** toggles, and adjustable **`Background Opacity (%)`** (`0%–100%`) so deck and touchstrip wallpapers shine through.
+- **Stitched 2-Dial Media Player & Event-Driven MPRIS**:
+  - Auto-stitches **Media** placed on the two middle Stream Deck + / + XL dials into a unified `400×100` card: Left Dial controls **Prev/Next & Play/Pause**, Right Dial controls **Volume & Mute** with an on-demand 3-second TouchPulse-style Volume Bar HUD, optional Gaussian-blurred **Album Art Backdrop** (off by default), adjustable **Background Opacity (%)**, and customizable **Volume Source** (`Auto`, `MPRIS`, or `PipeWire`).
+  - Upgraded MPRIS tracking to event-driven D-Bus `PropertiesChanged` / `Seeked` / `NameOwnerChanged` signals for instant track updates and fixed stitched dial persistence across page switches.
+- **External Plugin Bridge `select_slot` Support**:
+  - Added slot-ownership-validated `BridgeEvent::SelectSlot` so external native plugins (such as Music Assistant) can jump directly between stitched partner and master dials in the Inspector and canvas.
+
 ## 0.5.1
 - **Ballista Store "Update All" Batch Updater**:
   - Added a glowing amber **`Update All (N)`** button in the **Installed Plugins** header whenever 2 or more plugin/pack updates are available (and updated the header bar CTA to display **`Updates Available (N)`** with immediate badge sync to the main window).

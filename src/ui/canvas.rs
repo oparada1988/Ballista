@@ -36,6 +36,7 @@ struct TextureCacheKey {
     height: i32,
     radius_tenths: i32,
     preserve_aspect: bool,
+    scale_pct: u32,
 }
 
 struct BoundedTextureCache {
@@ -237,6 +238,7 @@ pub fn create_rounded_texture(path: &str, width: i32, height: i32, radius: f64, 
         height,
         radius_tenths: (radius * 10.0).round() as i32,
         preserve_aspect,
+        scale_pct: 100,
     };
     if let Some(hit) = TEXTURE_CACHE.with(|c| c.borrow().get(&cache_key)) {
         return Some(hit);
@@ -307,6 +309,128 @@ pub fn create_rounded_texture(path: &str, width: i32, height: i32, radius: f64, 
     .upcast();
     TEXTURE_CACHE.with(|c| c.borrow_mut().insert(cache_key, texture.clone()));
     Some(texture)
+}
+
+/// Renders a center-zoomed rounded texture when `scale_pct > 100`, cleanly clipped to the
+/// target `(box_w, box_h)` viewport at 2× HiDPI resolution so oversized icons zoom from dead center.
+pub fn create_scaled_rounded_texture(
+    path: &str,
+    box_w: i32,
+    box_h: i32,
+    scale_pct: u32,
+    radius: f64,
+) -> Option<gtk::gdk::Texture> {
+    let clamped = scale_pct.clamp(20, 200);
+    if clamped <= 100 {
+        return create_rounded_texture(path, box_w, box_h, radius, true);
+    }
+    use gtk::gdk::prelude::GdkCairoContextExt;
+    let stamp = file_content_stamp(path)?;
+    let cache_key = TextureCacheKey {
+        path: path.to_string(),
+        stamp,
+        width: box_w,
+        height: box_h,
+        radius_tenths: (radius * 10.0).round() as i32,
+        preserve_aspect: true,
+        scale_pct: clamped,
+    };
+    if let Some(hit) = TEXTURE_CACHE.with(|c| c.borrow().get(&cache_key)) {
+        return Some(hit);
+    }
+
+    let pw = (box_w * 2).max(24);
+    let ph = (box_h * 2).max(24);
+    let zoom = (clamped as f64) / 100.0;
+    let target_w = ((pw as f64) * zoom).round().max(16.0) as i32;
+    let target_h = ((ph as f64) * zoom).round().max(16.0) as i32;
+
+    let is_svg = path.to_lowercase().ends_with(".svg");
+    let pb = if is_svg {
+        gdk_pixbuf::Pixbuf::from_file_at_scale(path, target_w, target_h, true).ok()?
+    } else {
+        let raw = gdk_pixbuf::Pixbuf::from_file(path).ok()?;
+        let rw = raw.width().max(1) as f64;
+        let rh = raw.height().max(1) as f64;
+        let fit = (target_w as f64 / rw).min(target_h as f64 / rh);
+        let dw = (rw * fit).round().max(1.0) as i32;
+        let dh = (rh * fit).round().max(1.0) as i32;
+        if dw == raw.width() && dh == raw.height() {
+            raw
+        } else {
+            raw.scale_simple(dw, dh, gdk_pixbuf::InterpType::Bilinear)?
+        }
+    };
+
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+
+    if radius > 0.0 {
+        let r = (radius * 2.0).min((pw.min(ph) as f64) / 2.0);
+        let w = pw as f64;
+        let h = ph as f64;
+        cr.new_sub_path();
+        cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+        cr.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+        cr.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(r, r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+        cr.close_path();
+        cr.clip();
+    }
+
+    let ox = (pw as f64 - pb.width() as f64) / 2.0;
+    let oy = (ph as f64 - pb.height() as f64) / 2.0;
+    cr.set_source_pixbuf(&pb, ox, oy);
+    let _ = cr.paint();
+    drop(cr);
+
+    let stride = surface.stride();
+    let data = surface.take_data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    let texture: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
+        pw,
+        ph,
+        gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride as usize,
+    )
+    .upcast();
+    TEXTURE_CACHE.with(|c| c.borrow_mut().insert(cache_key, texture.clone()));
+    Some(texture)
+}
+
+/// Resolves an icon paintable with support for both downscaling (`<= 100%`) and center-cropped
+/// upscaling (`101%–200%`).
+pub fn lookup_scaled_icon_paintable(
+    icon_path: Option<&str>,
+    icon_name: Option<&str>,
+    box_w: i32,
+    box_h: i32,
+    scale_pct: u32,
+    radius: f64,
+) -> Option<gtk::gdk::Paintable> {
+    let clamped = scale_pct.clamp(20, 200);
+    if clamped <= 100 {
+        let tw = ((box_w as f64 * clamped as f64 / 100.0).round() as i32).max(12);
+        let th = ((box_h as f64 * clamped as f64 / 100.0).round() as i32).max(12);
+        return lookup_rect_paintable(icon_path, icon_name, tw, th, radius);
+    }
+    if let Some(path) = icon_path {
+        if std::path::Path::new(path).exists() {
+            if let Some(tex) = create_scaled_rounded_texture(path, box_w, box_h, clamped, radius) {
+                return Some(tex.upcast());
+            }
+        }
+    }
+    if let Some(name) = icon_name.filter(|s| !s.is_empty()) {
+        let req_sz = ((box_w.max(box_h) as f64) * (clamped as f64 / 100.0)).round() as i32;
+        if let Some(resolved) = resolve_icon_path(name, req_sz.max(32)) {
+            if let Some(tex) = create_scaled_rounded_texture(&resolved, box_w, box_h, clamped, radius) {
+                return Some(tex.upcast());
+            }
+        }
+    }
+    lookup_rect_paintable(icon_path, icon_name, box_w, box_h, radius)
 }
 
 /// Resolves a rectangular (e.g. 2:1 dial card) paintable at crisp HiDPI resolution
@@ -2642,6 +2766,7 @@ impl Canvas {
                     let nh_draw = self.native_host.clone();
                     let dkey_draw = self.active_device_key.clone();
                     let slot_name = format!("key_{idx}");
+                    let lbl_st_native = label_state.clone();
                     native_da.set_draw_func(move |_area, cr, width, height| {
                         if width <= 0 || height <= 0 {
                             return;
@@ -2656,9 +2781,15 @@ impl Canvas {
                         cr.arc(r, r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
                         cr.close_path();
                         cr.clip();
+                        let has_lbl = {
+                            let st = lbl_st_native.borrow();
+                            !st.top.is_empty() || !st.center.is_empty() || !st.bottom.is_empty()
+                        };
                         if let Some(ref host) = *nh_draw.borrow() {
                             let dkey = dkey_draw.borrow();
-                            let _ = host.render_slot_visual(&dkey, &slot_name, cr, w, h);
+                            let _ = crate::native_sdk::with_render_label_visibility(has_lbl, || {
+                                host.render_slot_visual(&dkey, &slot_name, cr, w, h)
+                            });
                         }
                     });
                 }
@@ -2903,13 +3034,23 @@ impl Canvas {
                     let nh_touch = self.native_host.clone();
                     let dkey_touch = self.active_device_key.clone();
                     let slot_name = format!("dial_{slot_idx}");
+                    let lbl_st_touch = slot_label_state.clone();
                     slot_native_da.set_draw_func(move |_area, cr, width, height| {
                         if width <= 0 || height <= 0 {
                             return;
                         }
+                        let has_lbl = lbl_st_touch
+                            .borrow()
+                            .as_ref()
+                            .map(|(app, allow_c)| {
+                                (*allow_c || app.has_plugin_labels()) && app.has_any_visible_label()
+                            })
+                            .unwrap_or(false);
                         if let Some(ref host) = *nh_touch.borrow() {
                             let dkey = dkey_touch.borrow();
-                            let _ = host.render_slot_visual(&dkey, &slot_name, cr, width as f64, height as f64);
+                            let _ = crate::native_sdk::with_render_label_visibility(has_lbl, || {
+                                host.render_slot_visual(&dkey, &slot_name, cr, width as f64, height as f64)
+                            });
                         }
                     });
                 }
@@ -4394,9 +4535,10 @@ impl Canvas {
                             }
                         } else {
                             let btn_sz = (self.current_btn_size.get() - 4).max(20) as f64;
-                            let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
-                            let icon_sz = ((btn_sz * scale_pct) as i32).max(12);
-                            let pad = if app.icon_scale < 100 {
+                            let clamped_scale = app.icon_scale.clamp(20, 200);
+                            let scale_pct = (clamped_scale as f64) / 100.0;
+                            let icon_sz = ((btn_sz * scale_pct.min(1.0)) as i32).max(12);
+                            let pad = if clamped_scale < 100 {
                                 ((btn_sz * (1.0 - scale_pct)) / 2.0).round() as i32
                             } else {
                                 0
@@ -4444,9 +4586,9 @@ impl Canvas {
                                 // (e.g. Lock/Unlock, page rename, pane resize, or sibling slot SetState).
                             } else {
                                 let desired_sig = if let Some(p) = icon_path {
-                                    Some(format!("p:{p}:{:?}:{:?}:{icon_sz}:{pad}", icon_stamp, icon_name))
+                                    Some(format!("p:{p}:{:?}:{:?}:{icon_sz}:{pad}:{}", icon_stamp, icon_name, clamped_scale))
                                 } else if let Some(n) = icon_name {
-                                    Some(format!("n:{n}:{icon_sz}:{pad}"))
+                                    Some(format!("n:{n}:{icon_sz}:{pad}:{}", clamped_scale))
                                 } else {
                                     None
                                 };
@@ -4535,13 +4677,13 @@ impl Canvas {
                                                     let _ = sender.send_blocking(raw_frames);
                                                 }
                                             });
-                                        } else if let Some(paintable) = lookup_icon_paintable(Some(path), icon_name, icon_sz, 11.0) {
+                                        } else if let Some(paintable) = lookup_scaled_icon_paintable(Some(path), icon_name, btn_sz as i32, btn_sz as i32, clamped_scale, 11.0) {
                                             icon.set_paintable(Some(&paintable));
                                             icon.set_visible(true);
                                         } else {
                                             icon.set_visible(false);
                                         }
-                                    } else if let Some(paintable) = lookup_icon_paintable(None, icon_name, icon_sz, 11.0) {
+                                    } else if let Some(paintable) = lookup_scaled_icon_paintable(None, icon_name, btn_sz as i32, btn_sz as i32, clamped_scale, 11.0) {
                                         icon.set_paintable(Some(&paintable));
                                         icon.set_visible(true);
                                     } else {
@@ -5160,9 +5302,10 @@ impl Canvas {
                                 touch_sigs[idx] = Some("native".to_string());
                                 icon.set_visible(false);
                             } else {
-                                let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
-                                let target_w = ((slot_w as f64 * scale_pct).round() as i32).max(24);
-                                let target_h = ((slot_h as f64 * scale_pct).round() as i32).max(16);
+                                let clamped_scale = app.icon_scale.clamp(20, 200);
+                                let scale_pct = (clamped_scale as f64) / 100.0;
+                                let target_w = ((slot_w as f64 * scale_pct.min(1.0)).round() as i32).max(24);
+                                let target_h = ((slot_h as f64 * scale_pct.min(1.0)).round() as i32).max(16);
 
                                 let icon_path = app.icon_path.as_deref();
                                 let icon_name = action.parameters.get("icon_name").map(|s| s.as_str())
@@ -5202,19 +5345,19 @@ impl Canvas {
                                     };
 
                                     if touch_sigs[idx] != desired_touch_sig {
-                                        if let Some(paintable) = lookup_rect_paintable(icon_path, icon_name, target_w, target_h, 0.0) {
+                                        if let Some(paintable) = lookup_scaled_icon_paintable(icon_path, icon_name, slot_w, slot_h, clamped_scale, 0.0) {
                                             let aspect = paintable.intrinsic_aspect_ratio();
                                             let is_dial_card = (1.80..=2.20).contains(&aspect);
                                             icon.set_paintable(Some(&paintable));
-                                            if app.icon_scale < 100 {
+                                            if clamped_scale < 100 {
                                                 icon.set_content_fit(gtk::ContentFit::Contain);
                                                 icon.set_halign(gtk::Align::Center);
                                                 icon.set_valign(gtk::Align::Center);
                                                 icon.set_size_request(target_w, target_h);
                                             } else {
-                                                // True 2:1 dial cards fill edge-to-edge (eliminating sub-pixel rounding gaps);
-                                                // square icons preserve their natural aspect ratio cleanly.
-                                                icon.set_content_fit(if is_dial_card {
+                                                // True 2:1 dial cards and center-zoomed >100% cards fill edge-to-edge;
+                                                // square icons at 100% preserve their natural aspect ratio cleanly.
+                                                icon.set_content_fit(if is_dial_card || clamped_scale > 100 {
                                                     gtk::ContentFit::Fill
                                                 } else {
                                                     gtk::ContentFit::Contain

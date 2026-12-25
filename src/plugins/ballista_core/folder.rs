@@ -143,7 +143,11 @@ impl BallistaAction for FolderAction {
         let fw = min_d * 0.56;
         let fh = min_d * 0.42;
         let fx = (w - fw) / 2.0;
-        let fy = h * 0.42 - fh / 2.0;
+        let fy = if crate::native_sdk::current_render_has_visible_label() {
+            h * 0.42 - fh / 2.0
+        } else {
+            (h - fh) / 2.0
+        };
         let tab_w = fw * 0.42;
         let tab_h = fh * 0.22;
 
@@ -214,11 +218,16 @@ impl BallistaAction for FolderBackAction {
         let min_d = w.min(h).max(24.0);
 
         let sz = (min_d * 0.36).clamp(14.0, 40.0);
+        let y_frac = if crate::native_sdk::current_render_has_visible_label() {
+            0.41
+        } else {
+            0.50
+        };
         draw_cairo_text(
             cr,
             "↩",
             4.0,
-            h * 0.41 - sz * 0.56,
+            h * y_frac - sz * 0.56,
             sz,
             (0.847, 0.706, 0.996),
             true,
