@@ -1,5 +1,18 @@
 # Changelogs
 
+## 0.6.0
+- **Multi-Desktop Smart Profiles (Automatic App-Aware Profile Switching)**:
+  - Automatically switches Stream Deck profiles when your focused window changes across **GNOME Wayland** (with companion extension support), **KDE Plasma 6 Wayland** (live KWin scripting bridge via `Script.run` with KDE open-window listing), **Hyprland**, **Sway**, **i3**, and **X11**.
+  - Added full Smart Profiles configuration in **Settings** with **Pick Open Window** binding, fallback default profiles, and **Simulated Deck** switching support.
+- **New Ballista Market Headerbar Icon & Accent Badge**:
+  - Updated the Ballista Market headerbar button with a crisp new monochrome symbolic basket icon, refreshed tooltip, and a system-accent update notification badge.
+- **GTK4 Profile-Switch Crash Fix & Live Rebuild Hardening**:
+  - Fixed a GTK4 `DropDown` re-entrancy SIGSEGV on profile switches by deferring header profile/device switches and native Inspector / Multi-Action / Plugin Settings live config rebuilds via coalesced idle callbacks and diff-aware model updates.
+  - Guarded `DropDown`/`ComboRow` handlers against `INVALID_LIST_POSITION`, flushed `persist_profiles()` before opening Preferences so in-memory edits are never lost, and added a non-deadlocking `ballista.log` panic hook.
+- **Graceful Desktop-Logout Handling & Tag-Gated Updater CI**:
+  - Added clean session-logout shutdown handling so hardware displays blank cleanly on desktop exit.
+  - Updated `Build Updater Package` CI to publish verified `dist` release packages atomically on `v*` release tags.
+
 ## 0.5.2
 - **Searchable Font Picker & Full Font Weight / Style Fidelity**:
   - Replaced GTK4's `FontDialogButton` with a fast, searchable virtualized Font Picker backed by a cached PangoCairo font scan so every installed system font family and face loads immediately and stays visible while filtering.
