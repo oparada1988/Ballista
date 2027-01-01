@@ -122,6 +122,14 @@ pub struct WindowState {
     /// Global pause gate controlled by the GNOME Quick Settings "Ballista" toggle pill (defaults to `false`).
     #[serde(default)]
     pub smart_profiles_global_paused: bool,
+    /// Persisted pre-expansion window widths used to shrink back when Left/Right docks collapse
+    /// (survives restarts & force-closes; cleared on manual width resize or Reset Docks).
+    #[serde(default)]
+    pub dock_expand_w_stack: Vec<i32>,
+    /// Persisted pre-expansion window heights used to shrink back when Top/Bottom docks collapse
+    /// (survives restarts & force-closes; cleared on manual height resize or Reset Docks).
+    #[serde(default)]
+    pub dock_expand_h_stack: Vec<i32>,
 }
 
 fn default_auto_update_check() -> bool {
@@ -201,6 +209,8 @@ impl Default for WindowState {
             smart_profiles_enabled: HashMap::new(),
             smart_profiles_return_to_default: HashMap::new(),
             smart_profiles_global_paused: false,
+            dock_expand_w_stack: Vec::new(),
+            dock_expand_h_stack: Vec::new(),
         }
     }
 }
@@ -462,6 +472,8 @@ impl WindowState {
         self.sidebar_floating_height = 640;
         self.inspector_floating_width = 620;
         self.inspector_floating_height = 440;
+        self.dock_expand_w_stack.clear();
+        self.dock_expand_h_stack.clear();
     }
 }
 
@@ -601,5 +613,30 @@ mod tests {
         assert!(restored.smart_profiles_enabled_for("DECK_A"));
         assert!(!restored.smart_profiles_return_to_default_for("DECK_A"));
         assert!(restored.smart_profiles_global_paused);
+    }
+
+    #[test]
+    fn dock_expand_stacks_persist_default_empty_and_reset_cleanly() {
+        let mut st = WindowState::default();
+        assert!(st.dock_expand_w_stack.is_empty());
+        assert!(st.dock_expand_h_stack.is_empty());
+
+        st.dock_expand_w_stack = vec![700, 980];
+        st.dock_expand_h_stack = vec![520];
+
+        let json = serde_json::to_string(&st).unwrap();
+        let mut restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.dock_expand_w_stack, vec![700, 980]);
+        assert_eq!(restored.dock_expand_h_stack, vec![520]);
+
+        // Legacy window_state.json without restore stacks deserializes cleanly as empty
+        let legacy = r#"{"window_width":1160,"window_height":780,"sidebar_position":820,"work_paned_position":440}"#;
+        let parsed: WindowState = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.dock_expand_w_stack.is_empty());
+        assert!(parsed.dock_expand_h_stack.is_empty());
+
+        restored.reset_dock_layout();
+        assert!(restored.dock_expand_w_stack.is_empty());
+        assert!(restored.dock_expand_h_stack.is_empty());
     }
 }

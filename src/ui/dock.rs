@@ -370,6 +370,25 @@ fn update_axis_restore_stack(
     }
 }
 
+/// Sanitizes a persisted per-axis pre-expansion restore stack loaded from `window_state.json`.
+/// Drops corrupt/sub-floor entries (`< min_dim`) and caps depth to `visible_edges` (clearing the
+/// stack when no edges on that axis are currently visible).
+fn sanitize_loaded_restore_stack(
+    saved: &[i32],
+    visible_edges: usize,
+    min_dim: i32,
+) -> Vec<i32> {
+    if visible_edges == 0 {
+        return Vec::new();
+    }
+    saved
+        .iter()
+        .copied()
+        .filter(|&d| d >= min_dim)
+        .take(visible_edges)
+        .collect()
+}
+
 fn count_visible_axis_edges(st: &DockState, vertical_edges: bool) -> usize {
     let edges = if vertical_edges {
         [DockPlacement::Left, DockPlacement::Right]
@@ -557,7 +576,14 @@ impl DockManager {
         profile: Rc<RefCell<Profile>>,
         initial_state: &WindowState,
     ) -> Rc<Self> {
-        let state = Rc::new(RefCell::new(DockState::from_window_state(initial_state)));
+        let dock_state = DockState::from_window_state(initial_state);
+        let init_lr_edges = count_visible_axis_edges(&dock_state, true);
+        let init_tb_edges = count_visible_axis_edges(&dock_state, false);
+        let init_w_stack =
+            sanitize_loaded_restore_stack(&initial_state.dock_expand_w_stack, init_lr_edges, 300);
+        let init_h_stack =
+            sanitize_loaded_restore_stack(&initial_state.dock_expand_h_stack, init_tb_edges, 240);
+        let state = Rc::new(RefCell::new(dock_state));
 
         let insp_scroll = gtk::ScrolledWindow::new();
         insp_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -617,9 +643,11 @@ impl DockManager {
             sidebar_chrome,
             inspector_chrome,
             divider_grips: RefCell::new(Vec::new()),
-            expand_w_stack: RefCell::new(Vec::new()),
-            expand_h_stack: RefCell::new(Vec::new()),
-            suppress_resize_until: Cell::new(None),
+            expand_w_stack: RefCell::new(init_w_stack),
+            expand_h_stack: RefCell::new(init_h_stack),
+            suppress_resize_until: Cell::new(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(800),
+            )),
             last_known_win_size: Cell::new((initial_state.window_width, initial_state.window_height)),
             pending_win_size: Cell::new(None),
             transition_gen: Cell::new(0),
@@ -1140,6 +1168,7 @@ impl DockManager {
             if let Some(m) = weak.upgrade() {
                 if m.transition_gen.get() == tx_gen && m.pending_win_size.get().is_none() {
                     m.sync_known_window_size();
+                    m.persist_state_debounced();
                 }
             }
         });
@@ -1177,13 +1206,25 @@ impl DockManager {
         }
 
         if !self.is_manual_resize_suppressed() && !is_window_constrained(&self.main_window) {
+            let mut stacks_cleared = false;
             if w_changed {
-                self.expand_w_stack.borrow_mut().clear();
+                let mut ws = self.expand_w_stack.borrow_mut();
+                if !ws.is_empty() {
+                    ws.clear();
+                    stacks_cleared = true;
+                }
                 self.pending_win_size.set(None);
             }
             if h_changed {
-                self.expand_h_stack.borrow_mut().clear();
+                let mut hs = self.expand_h_stack.borrow_mut();
+                if !hs.is_empty() {
+                    hs.clear();
+                    stacks_cleared = true;
+                }
                 self.pending_win_size.set(None);
+            }
+            if stacks_cleared {
+                self.persist_state_debounced();
             }
         }
 
@@ -1348,6 +1389,8 @@ impl DockManager {
         target.sidebar_floating_height = st.sidebar_floating_h;
         target.inspector_floating_width = st.inspector_floating_w;
         target.inspector_floating_height = st.inspector_floating_h;
+        target.dock_expand_w_stack = self.expand_w_stack.borrow().clone();
+        target.dock_expand_h_stack = self.expand_h_stack.borrow().clone();
     }
 
     /// Saves floating geometry and closes floating dock windows cleanly on application quit.
@@ -1371,6 +1414,8 @@ impl DockManager {
             )
         });
         let (_, avail_h) = self.compute_canvas_bounds_for_window(w, h);
+        let expand_w_stack = self.expand_w_stack.borrow().clone();
+        let expand_h_stack = self.expand_h_stack.borrow().clone();
         WindowState::mutate_debounced(move |s| {
             s.window_width = w;
             s.window_height = h;
@@ -1392,6 +1437,8 @@ impl DockManager {
             s.sidebar_floating_height = st.sidebar_floating_h;
             s.inspector_floating_width = st.inspector_floating_w;
             s.inspector_floating_height = st.inspector_floating_h;
+            s.dock_expand_w_stack = expand_w_stack;
+            s.dock_expand_h_stack = expand_h_stack;
         });
     }
 
@@ -1719,15 +1766,27 @@ impl DockManager {
     }
 
     /// Rescales the canvas immediately on window map (using saved default bounds if
-    /// unallocated) and once more on idle after GTK4 completes layout allocation,
-    /// without disturbing `expand_*_stack`.
+    /// unallocated) and once more on idle / settle after GTK4 + Wayland complete initial
+    /// layout allocation, without disturbing restored `expand_*_stack` entries.
     pub fn on_window_mapped(self: &Rc<Self>) {
+        // Guard restored `expand_*_stack` against initial compositor `xdg_toplevel.configure`
+        // notifications (e.g. fractional scaling or CSD settle on KDE/Wayland, or first reveal
+        // from `--background` tray boot).
+        self.suppress_manual_resize_for_ms(600);
         self.update_canvas_scale();
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             if let Some(m) = weak.upgrade() {
                 m.sync_known_window_size();
                 m.update_canvas_scale();
+            }
+        });
+        let weak_settle = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+            if let Some(m) = weak_settle.upgrade() {
+                if m.pending_win_size.get().is_none() {
+                    m.sync_known_window_size();
+                }
             }
         });
     }
@@ -2690,5 +2749,40 @@ mod tests {
         );
         // Zero defaults still clamp safely to minimum floor
         assert_eq!(resolve_canvas_host_bounds(0, 0, 0, 0, 0, 0), (600, 352));
+    }
+
+    #[test]
+    fn sanitize_loaded_restore_stack_preserves_restart_collapse_and_filters_stale_entries() {
+        // Repro #8 (horizontal): compact 700px -> expand Right (widens to 1034px) -> restart -> collapse
+        let mut w_stack = sanitize_loaded_restore_stack(&[700], 1, 300);
+        assert_eq!(w_stack, vec![700]);
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 1, 0, 1034), Some(700));
+        assert!(w_stack.is_empty());
+
+        // Repro #8 (vertical): compact 520px -> expand Bottom (grows to 834px) -> restart -> collapse
+        let mut h_stack = sanitize_loaded_restore_stack(&[520], 1, 240);
+        assert_eq!(h_stack, vec![520]);
+        assert_eq!(update_axis_restore_stack(&mut h_stack, 1, 0, 834), Some(520));
+        assert!(h_stack.is_empty());
+
+        // Multi-panel restart: Left + Right open with [700, 980]
+        let mut multi = sanitize_loaded_restore_stack(&[700, 980], 2, 300);
+        assert_eq!(multi, vec![700, 980]);
+        assert_eq!(update_axis_restore_stack(&mut multi, 2, 1, 1300), Some(980));
+        assert_eq!(update_axis_restore_stack(&mut multi, 1, 0, 980), Some(700));
+
+        // No visible edges on axis -> stale entries cleared on load
+        assert!(sanitize_loaded_restore_stack(&[700], 0, 300).is_empty());
+
+        // Excess entries truncated to visible_edges, keeping compact outermost width; corrupt entries dropped
+        assert_eq!(
+            sanitize_loaded_restore_stack(&[-10, 0, 120, 700, 980], 1, 300),
+            vec![700]
+        );
+
+        // Wide window that never needed to expand stays wide after restart + collapse
+        let mut wide = sanitize_loaded_restore_stack(&[1400], 1, 300);
+        assert_eq!(wide, vec![1400]);
+        assert_eq!(update_axis_restore_stack(&mut wide, 1, 0, 1400), None);
     }
 }
