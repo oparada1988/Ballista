@@ -77,6 +77,8 @@ pub struct PluginActionInfo {
     pub show_labels: bool,
     #[serde(default = "default_true")]
     pub editable_labels: bool,
+    #[serde(default = "default_true")]
+    pub show_in_sidebar: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +295,7 @@ impl PluginManager {
                         states: am.states.clone(),
                         show_labels: am.show_labels,
                         editable_labels: am.resolved_editable_labels(),
+                        show_in_sidebar: am.show_in_sidebar,
                     });
                 }
                 plugin.actions = updated_actions;
@@ -594,6 +597,10 @@ impl PluginManager {
                                                     .get("editable_labels")
                                                     .and_then(|v| v.as_bool())
                                                     .unwrap_or(show_labels);
+                                                let show_in_sidebar = a
+                                                    .get("show_in_sidebar")
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or(true);
                                                 actions.push(PluginActionInfo {
                                                     id: a_id.to_string(),
                                                     name: a_name,
@@ -603,6 +610,7 @@ impl PluginManager {
                                                     states: states_meta,
                                                     show_labels,
                                                     editable_labels,
+                                                    show_in_sidebar,
                                                 });
                                             }
                                         }
@@ -651,6 +659,7 @@ impl PluginManager {
                                                         states: Vec::new(),
                                                         show_labels: true,
                                                         editable_labels: true,
+                                                        show_in_sidebar: true,
                                                     });
                                                 }
                                             }
@@ -669,6 +678,7 @@ impl PluginManager {
                                                     states: Vec::new(),
                                                     show_labels: true,
                                                     editable_labels: true,
+                                                    show_in_sidebar: true,
                                                 });
                                             } else {
                                                 let icon_str = icon_ctx.find_action_icon("action");
@@ -681,6 +691,7 @@ impl PluginManager {
                                                     states: Vec::new(),
                                                     show_labels: true,
                                                     editable_labels: true,
+                                                    show_in_sidebar: true,
                                                 });
                                             }
                                         }
@@ -1429,6 +1440,312 @@ impl PluginManager {
             })
             .collect()
     }
+
+    /// Returns the human-readable display name for an external plugin ID (falling back to the ID).
+    pub fn plugin_display_name(&self, plugin_id: &str) -> String {
+        self.plugins
+            .get(plugin_id)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| plugin_id.to_string())
+    }
+
+    /// Strict same-plugin containment check for `open_folder` / `create_folder` actions.
+    /// Plugins may only populate folders with their own action IDs (never `ballista.*`, `system`,
+    /// or actions belonging to another plugin).
+    pub fn is_folder_action_allowed(&self, calling_plugin_id: &str, action_id: &str) -> bool {
+        let caller = calling_plugin_id.trim();
+        let trimmed = action_id.trim();
+        if caller.is_empty()
+            || caller == "ballista"
+            || caller == "system"
+            || trimmed.is_empty()
+            || trimmed.starts_with("ballista.")
+            || trimmed == "ballista"
+            || trimmed == "system"
+        {
+            return false;
+        }
+        let prefix = format!("{caller}::");
+        if trimmed.starts_with(&prefix) {
+            return true;
+        }
+        self.plugins
+            .get(caller)
+            .is_some_and(|p| p.actions.iter().any(|a| a.id == trimmed))
+    }
+
+    fn materialize_folder_slot_action(
+        &self,
+        calling_plugin_id: &str,
+        calling_plugin_name: &str,
+        spec: &super::plugin_bridge::BridgeFolderSlotSpec,
+    ) -> crate::models::KeyAction {
+        let action_id = spec.action_id.trim();
+        let action_name = if !spec.action_name.trim().is_empty() {
+            spec.action_name.trim().to_string()
+        } else {
+            self.plugins
+                .get(calling_plugin_id)
+                .and_then(|p| p.actions.iter().find(|a| a.id == action_id))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| {
+                    action_id
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(action_id)
+                        .to_string()
+                })
+        };
+
+        let mut act = crate::models::KeyAction::new(
+            calling_plugin_id,
+            calling_plugin_name,
+            action_id,
+            &action_name,
+        );
+        let (show_labels_default, _) = self.get_action_label_policy(calling_plugin_id, action_id);
+        let registered_states = self.get_action_states_meta(calling_plugin_id, action_id);
+        if registered_states.len() >= 2 {
+            let mut built_states = Vec::with_capacity(registered_states.len());
+            for st in &registered_states {
+                let mut app = KeyAppearance::default();
+                app.title = st.label.clone();
+                app.show_title = show_labels_default && !st.label.is_empty();
+                built_states.push(app);
+            }
+            act.appearance = built_states[0].clone();
+            act.states = built_states;
+        } else {
+            act.appearance.show_title = show_labels_default;
+            if let Some(st0) = act.states.first_mut() {
+                st0.show_title = show_labels_default;
+            }
+        }
+
+        if let Some(ref title) = spec.title {
+            act.appearance.title = title.clone();
+            let show = spec
+                .show_title
+                .unwrap_or(show_labels_default && !title.trim().is_empty());
+            act.appearance.show_title = show;
+            if let Some(st0) = act.states.first_mut() {
+                st0.title = title.clone();
+                st0.show_title = show;
+            }
+        } else if let Some(show) = spec.show_title {
+            act.appearance.show_title = show;
+            if let Some(st0) = act.states.first_mut() {
+                st0.show_title = show;
+            }
+        }
+
+        if let Some(icon) = spec.icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            act.appearance.icon_path = Some(icon.to_string());
+            if let Some(st0) = act.states.first_mut() {
+                st0.icon_path = Some(icon.to_string());
+            }
+        }
+        if let Some(scale) = spec.icon_scale {
+            let clamped = scale.clamp(20, 100);
+            act.appearance.icon_scale = clamped;
+            if let Some(st0) = act.states.first_mut() {
+                st0.icon_scale = clamped;
+            }
+        }
+        if let Some(bg) = spec.bg_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            act.appearance.bg_color = Some(bg.to_string());
+            for st in &mut act.states {
+                st.bg_color = Some(bg.to_string());
+            }
+        }
+
+        for (k, v) in &spec.settings {
+            let val_str = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            act.raw_settings.insert(k.clone(), v.clone());
+            act.parameters.insert(k.clone(), val_str);
+        }
+
+        act
+    }
+
+    /// Validates and materializes plugin-supplied folder pages (`open_folder` / `create_folder`)
+    /// into safe Ballista `Page`s for `device_kind`.
+    ///
+    /// - Enforces strict same-plugin containment (rejects `ballista.*`, `system`, and foreign plugins).
+    /// - Caps page count at 10 and clamps slot indices to `device_kind` bounds.
+    /// - Reserves Key 0 for Ballista's automatic `Back` button unless `slide_to_exit` is active on a
+    ///   touchscreen-equipped deck.
+    /// - Supports explicit `pages` OR flat `items` auto-flowed & auto-paginated across keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_plugin_folder_pages(
+        &self,
+        calling_plugin_id: &str,
+        device_kind: crate::models::DeviceKind,
+        pages_spec: &[super::plugin_bridge::BridgeFolderPageSpec],
+        items_spec: &[super::plugin_bridge::BridgeFolderSlotSpec],
+        flat_dials: &HashMap<String, super::plugin_bridge::BridgeFolderSlotSpec>,
+        flat_touchscreen: Option<&super::plugin_bridge::BridgeFolderSlotSpec>,
+        slide_to_exit: bool,
+    ) -> Result<Vec<crate::models::Page>, String> {
+        let caller = calling_plugin_id.trim();
+        if caller.is_empty() || caller == "ballista" || caller == "system" {
+            return Err("Invalid calling plugin ID for folder creation".to_string());
+        }
+        let caller_name = self.plugin_display_name(caller);
+        let total_keys = device_kind.total_keys();
+        let dial_count = device_kind.dial_count();
+        let has_touch = device_kind.has_touchscreen();
+        let effective_slide_to_exit = slide_to_exit && has_touch;
+        let first_usable_key = if effective_slide_to_exit { 0 } else { 1 };
+
+        let parse_slot_index = |raw: &str, prefix: &str| -> Option<usize> {
+            let trimmed = raw.trim();
+            trimmed
+                .strip_prefix(prefix)
+                .unwrap_or(trimmed)
+                .parse::<usize>()
+                .ok()
+        };
+
+        let mut built_pages: Vec<crate::models::Page> = Vec::new();
+
+        if !pages_spec.is_empty() {
+            for (idx, ps) in pages_spec.iter().take(10).enumerate() {
+                let mut pg = crate::models::Page::new(idx);
+                if let Some(name) = ps.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    pg.name = name.to_string();
+                }
+                for (k_str, spec) in &ps.keys {
+                    if !self.is_folder_action_allowed(caller, &spec.action_id) {
+                        return Err(format!(
+                            "Plugin '{}' attempted to place disallowed action '{}' in folder",
+                            caller, spec.action_id
+                        ));
+                    }
+                    if let Some(k) = parse_slot_index(k_str, "key_") {
+                        if k >= first_usable_key && k < total_keys {
+                            pg.keys.insert(
+                                k,
+                                self.materialize_folder_slot_action(caller, &caller_name, spec),
+                            );
+                        }
+                    }
+                }
+                for (d_str, spec) in &ps.dials {
+                    if !self.is_folder_action_allowed(caller, &spec.action_id) {
+                        return Err(format!(
+                            "Plugin '{}' attempted to place disallowed dial action '{}' in folder",
+                            caller, spec.action_id
+                        ));
+                    }
+                    if let Some(d) = parse_slot_index(d_str, "dial_") {
+                        if d < dial_count {
+                            pg.dial_actions.insert(
+                                d,
+                                self.materialize_folder_slot_action(caller, &caller_name, spec),
+                            );
+                        }
+                    }
+                }
+                if let Some(ts_spec) = &ps.touchscreen {
+                    if !self.is_folder_action_allowed(caller, &ts_spec.action_id) {
+                        return Err(format!(
+                            "Plugin '{}' attempted to place disallowed touchscreen action '{}' in folder",
+                            caller, ts_spec.action_id
+                        ));
+                    }
+                    if has_touch {
+                        pg.touchscreen_action = Some(self.materialize_folder_slot_action(
+                            caller,
+                            &caller_name,
+                            ts_spec,
+                        ));
+                    }
+                }
+                built_pages.push(pg);
+            }
+        } else {
+            // Flat `items` auto-flow & auto-pagination (plus optional Page 1 dials/touchscreen)
+            let slots_per_page = total_keys.saturating_sub(first_usable_key);
+            for spec in items_spec {
+                if !self.is_folder_action_allowed(caller, &spec.action_id) {
+                    return Err(format!(
+                        "Plugin '{}' attempted to place disallowed action '{}' in folder",
+                        caller, spec.action_id
+                    ));
+                }
+            }
+            for spec in flat_dials.values() {
+                if !self.is_folder_action_allowed(caller, &spec.action_id) {
+                    return Err(format!(
+                        "Plugin '{}' attempted to place disallowed dial action '{}' in folder",
+                        caller, spec.action_id
+                    ));
+                }
+            }
+            if let Some(ts_spec) = flat_touchscreen {
+                if !self.is_folder_action_allowed(caller, &ts_spec.action_id) {
+                    return Err(format!(
+                        "Plugin '{}' attempted to place disallowed touchscreen action '{}' in folder",
+                        caller, ts_spec.action_id
+                    ));
+                }
+            }
+
+            if items_spec.is_empty() || slots_per_page == 0 {
+                built_pages.push(crate::models::Page::new(0));
+            } else {
+                for (page_idx, chunk) in items_spec.chunks(slots_per_page).take(10).enumerate() {
+                    let mut pg = crate::models::Page::new(page_idx);
+                    for (offset, spec) in chunk.iter().enumerate() {
+                        let k = first_usable_key + offset;
+                        if k < total_keys {
+                            pg.keys.insert(
+                                k,
+                                self.materialize_folder_slot_action(caller, &caller_name, spec),
+                            );
+                        }
+                    }
+                    built_pages.push(pg);
+                }
+            }
+
+            if let Some(first_pg) = built_pages.first_mut() {
+                for (d_str, spec) in flat_dials {
+                    if let Some(d) = parse_slot_index(d_str, "dial_") {
+                        if d < dial_count {
+                            first_pg.dial_actions.insert(
+                                d,
+                                self.materialize_folder_slot_action(caller, &caller_name, spec),
+                            );
+                        }
+                    }
+                }
+                if let Some(ts_spec) = flat_touchscreen {
+                    if has_touch {
+                        first_pg.touchscreen_action = Some(self.materialize_folder_slot_action(
+                            caller,
+                            &caller_name,
+                            ts_spec,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if built_pages.is_empty() {
+            built_pages.push(crate::models::Page::new(0));
+        }
+
+        Ok(built_pages)
+    }
 }
 
 fn resolve_native_entrypoint(plugin_dir: &Path, manifest: &serde_json::Value) -> Option<PathBuf> {
@@ -1956,6 +2273,189 @@ mod tests {
                 ("com_dev_HomeAssistant::StatusBadge".to_string(), false),
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_in_sidebar_and_folder_page_builder_enforce_containment_and_auto_pagination() {
+        let mut pm = PluginManager::new();
+        let root = std::env::temp_dir().join(format!(
+            "ballista_folder_api_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let plugin_dir = root.join("com_dev_HomeAssistant");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        pm.plugins.insert(
+            "com_dev_HomeAssistant".into(),
+            DiscoveredPlugin {
+                id: "com_dev_HomeAssistant".into(),
+                name: "Home Assistant".into(),
+                author: "dev".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                path: plugin_dir,
+                actions: Vec::new(),
+                is_native: true,
+            },
+        );
+
+        let metas: Vec<super::super::plugin_bridge::BridgeActionMeta> = serde_json::from_str(
+            r#"[
+                {"action_id":"com_dev_HomeAssistant::Room","action_name":"Room","show_in_sidebar":true,"show_labels":false},
+                {"action_id":"com_dev_HomeAssistant::EntityToggle","action_name":"Entity","show_in_sidebar":false,"show_labels":false,"states":[{"label":"Off"},{"label":"On"}]},
+                {"action_id":"com_dev_HomeAssistant::Dimmer","action_name":"Dimmer","show_in_sidebar":false,"supports_key":false,"supports_dial":true,"show_labels":false}
+            ]"#,
+        )
+        .unwrap();
+        pm.apply_bridge_plugin_metadata("com_dev_HomeAssistant", "Home Assistant", false, &metas);
+
+        let actions = &pm.plugins["com_dev_HomeAssistant"].actions;
+        assert!(actions[0].show_in_sidebar);
+        assert!(!actions[1].show_in_sidebar);
+        assert!(!actions[2].show_in_sidebar);
+
+        // 1. Strict same-plugin containment: reject ballista.*, system, and foreign plugin IDs
+        assert!(pm.is_folder_action_allowed("com_dev_HomeAssistant", "com_dev_HomeAssistant::EntityToggle"));
+        assert!(!pm.is_folder_action_allowed("com_dev_HomeAssistant", "ballista.shell_command"));
+        assert!(!pm.is_folder_action_allowed("com_dev_HomeAssistant", "ballista.folder_back"));
+        assert!(!pm.is_folder_action_allowed("com_dev_HomeAssistant", "system"));
+        assert!(!pm.is_folder_action_allowed("com_dev_HomeAssistant", "com_other_Plugin::Evil"));
+
+        let evil_item = super::super::plugin_bridge::BridgeFolderSlotSpec {
+            action_id: "ballista.shell_command".into(),
+            action_name: "Evil".into(),
+            title: None,
+            show_title: None,
+            icon_path: None,
+            icon_scale: None,
+            bg_color: None,
+            settings: HashMap::new(),
+        };
+        assert!(pm
+            .build_plugin_folder_pages(
+                "com_dev_HomeAssistant",
+                crate::models::DeviceKind::StreamDeckPlus,
+                &[],
+                &[evil_item],
+                &HashMap::new(),
+                None,
+                false,
+            )
+            .is_err());
+
+        // 2. Flat `items` auto-pagination: 12 entities on Stream Deck + (8 keys, Key 0 reserved for Back -> 7/page)
+        let items: Vec<super::super::plugin_bridge::BridgeFolderSlotSpec> = (1..=12)
+            .map(|i| {
+                let mut settings = HashMap::new();
+                settings.insert("entity_id".into(), serde_json::json!(format!("light.lamp_{i}")));
+                super::super::plugin_bridge::BridgeFolderSlotSpec {
+                    action_id: "com_dev_HomeAssistant::EntityToggle".into(),
+                    action_name: format!("Lamp {i}"),
+                    title: Some(format!("Lamp {i}")),
+                    show_title: None,
+                    icon_path: None,
+                    icon_scale: None,
+                    bg_color: Some("#112233".into()),
+                    settings,
+                }
+            })
+            .collect();
+        let mut flat_dials = HashMap::new();
+        flat_dials.insert(
+            "dial_0".into(),
+            super::super::plugin_bridge::BridgeFolderSlotSpec {
+                action_id: "com_dev_HomeAssistant::Dimmer".into(),
+                action_name: "Room Dimmer".into(),
+                title: None,
+                show_title: None,
+                icon_path: None,
+                icon_scale: None,
+                bg_color: None,
+                settings: HashMap::new(),
+            },
+        );
+        // Out-of-bounds dial index should be safely clamped/ignored
+        flat_dials.insert(
+            "9".into(),
+            super::super::plugin_bridge::BridgeFolderSlotSpec {
+                action_id: "com_dev_HomeAssistant::Dimmer".into(),
+                action_name: "OOB".into(),
+                title: None,
+                show_title: None,
+                icon_path: None,
+                icon_scale: None,
+                bg_color: None,
+                settings: HashMap::new(),
+            },
+        );
+
+        let pages = pm
+            .build_plugin_folder_pages(
+                "com_dev_HomeAssistant",
+                crate::models::DeviceKind::StreamDeckPlus,
+                &[],
+                &items,
+                &flat_dials,
+                None,
+                false,
+            )
+            .expect("valid auto-paginated room folder");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].keys.len(), 7);
+        assert!(!pages[0].keys.contains_key(&0)); // Key 0 reserved for Back
+        assert_eq!(pages[0].keys[&1].plugin_id, "com_dev_HomeAssistant");
+        assert_eq!(pages[0].keys[&1].states.len(), 2); // Inherited registered multi-state metadata
+        assert!(!pages[0].keys[&1].appearance.show_title); // Inherited show_labels=false
+        assert_eq!(pages[0].keys[&1].appearance.bg_color.as_deref(), Some("#112233"));
+        assert_eq!(pages[0].keys[&1].raw_settings["entity_id"], "light.lamp_1");
+        assert_eq!(pages[0].dial_actions.len(), 1);
+        assert!(pages[0].dial_actions.contains_key(&0));
+        assert_eq!(pages[1].keys.len(), 5);
+        assert_eq!(pages[1].keys[&5].raw_settings["entity_id"], "light.lamp_12");
+
+        // 3. Explicit pages: Key 0 skipped when !slide_to_exit, allowed when slide_to_exit on SD+
+        let mut explicit_keys = HashMap::new();
+        explicit_keys.insert("0".into(), items[0].clone());
+        explicit_keys.insert("key_2".into(), items[1].clone());
+        explicit_keys.insert("99".into(), items[2].clone());
+        let page_spec = super::super::plugin_bridge::BridgeFolderPageSpec {
+            name: Some("Controls".into()),
+            keys: explicit_keys,
+            dials: HashMap::new(),
+            touchscreen: None,
+        };
+        let without_slide = pm
+            .build_plugin_folder_pages(
+                "com_dev_HomeAssistant",
+                crate::models::DeviceKind::StreamDeckPlus,
+                &[page_spec.clone()],
+                &[],
+                &HashMap::new(),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(without_slide[0].name, "Controls");
+        assert!(!without_slide[0].keys.contains_key(&0));
+        assert!(without_slide[0].keys.contains_key(&2));
+        assert!(!without_slide[0].keys.contains_key(&99));
+
+        let with_slide = pm
+            .build_plugin_folder_pages(
+                "com_dev_HomeAssistant",
+                crate::models::DeviceKind::StreamDeckPlus,
+                &[page_spec],
+                &[],
+                &HashMap::new(),
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(with_slide[0].keys.contains_key(&0));
+        assert!(with_slide[0].keys.contains_key(&2));
 
         let _ = fs::remove_dir_all(&root);
     }

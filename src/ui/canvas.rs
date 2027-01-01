@@ -4341,9 +4341,16 @@ impl Canvas {
         }
         self.sync_page_rearrange_visuals();
 
-        let can_add_page = total_pages < 10;
+        let in_transient = profile.is_in_transient_folder();
+        let can_add_page = !in_transient && total_pages < 10;
         self.add_page_btn.set_sensitive(can_add_page);
-        if total_pages >= 10 {
+        if in_transient {
+            let tip = profile
+                .current_transient_folder()
+                .map(|(_, tf)| format!("Live folder managed by {}", tf.owner_plugin_name))
+                .unwrap_or_else(|| "Live folder managed by plugin".to_string());
+            self.add_page_btn.set_tooltip_text(Some(&tip));
+        } else if total_pages >= 10 {
             self.add_page_btn
                 .set_tooltip_text(Some("Maximum of 10 pages reached"));
         } else if in_folder {

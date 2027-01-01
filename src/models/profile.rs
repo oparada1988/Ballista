@@ -197,6 +197,22 @@ impl Page {
     }
 }
 
+/// Runtime-only plugin-managed dynamic folder (opened via `open_folder`, never written to `profiles.json`).
+#[derive(Debug, Clone)]
+pub struct TransientFolder {
+    /// Authenticated plugin ID that owns this dynamic folder.
+    pub owner_plugin_id: String,
+    /// Human-friendly plugin name shown in UI read-only tooltips / notices.
+    pub owner_plugin_name: String,
+    /// Pages inside this dynamic folder (1..=10).
+    pub pages: Vec<Page>,
+    /// Whether swipe-to-exit is active on touchscreen decks.
+    pub slide_to_exit: bool,
+}
+
+/// Maximum nested transient folder depth allowed via `open_folder`.
+pub const MAX_TRANSIENT_FOLDER_DEPTH: usize = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -234,6 +250,9 @@ pub struct Profile {
     /// Transient runtime active page index per folder currently on `folder_stack`
     #[serde(skip)]
     pub folder_page_indices: HashMap<String, usize>,
+    /// Transient runtime plugin-managed dynamic folders (never serialized to `profiles.json`)
+    #[serde(skip)]
+    pub transient_folders: HashMap<String, TransientFolder>,
 }
 
 fn make_folder_back_key() -> KeyAction {
@@ -284,6 +303,7 @@ impl Profile {
             is_default: false,
             folder_stack: Vec::new(),
             folder_page_indices: HashMap::new(),
+            transient_folders: HashMap::new(),
         }
     }
 
@@ -324,6 +344,9 @@ impl Profile {
     }
 
     fn folder_page_count(&self, fid: &str) -> usize {
+        if let Some(tf) = self.transient_folders.get(fid) {
+            return tf.pages.len();
+        }
         if !self.folders.contains_key(fid) {
             return 0;
         }
@@ -335,6 +358,9 @@ impl Profile {
     }
 
     fn folder_page_ref(&self, fid: &str, idx: usize) -> Option<&Page> {
+        if let Some(tf) = self.transient_folders.get(fid) {
+            return tf.pages.get(idx);
+        }
         if idx == 0 {
             self.folders.get(fid)
         } else {
@@ -345,6 +371,9 @@ impl Profile {
     }
 
     fn folder_page_mut(&mut self, fid: &str, idx: usize) -> Option<&mut Page> {
+        if let Some(tf) = self.transient_folders.get_mut(fid) {
+            return tf.pages.get_mut(idx);
+        }
         if idx == 0 {
             self.folders.get_mut(fid)
         } else {
@@ -441,21 +470,50 @@ impl Profile {
         !self.folder_stack.is_empty()
     }
 
+    /// Returns `true` when the currently displayed folder is a transient, plugin-managed live folder.
+    pub fn is_in_transient_folder(&self) -> bool {
+        self.current_folder_id()
+            .is_some_and(|fid| self.transient_folders.contains_key(fid))
+    }
+
+    /// Returns `(folder_id, &TransientFolder)` when currently viewing a transient dynamic folder.
+    pub fn current_transient_folder(&self) -> Option<(&str, &TransientFolder)> {
+        let fid = self.current_folder_id()?;
+        self.transient_folders.get(fid).map(|tf| (fid, tf))
+    }
+
+    /// Returns `true` if `folder_id` is currently open on `folder_stack` as a transient folder
+    /// owned by `owner_plugin_id`.
+    pub fn has_open_transient_folder(&self, folder_id: &str, owner_plugin_id: &str) -> bool {
+        self.folder_stack.iter().any(|(id, _)| id == folder_id)
+            && self
+                .transient_folders
+                .get(folder_id)
+                .is_some_and(|tf| tf.owner_plugin_id == owner_plugin_id)
+    }
+
     pub fn folder_breadcrumb(&self) -> String {
         let mut parts = vec![self.page_display_name(self.current_page_idx)];
         for (_, name) in &self.folder_stack {
             parts.push(name.clone());
         }
-        parts.join("  ›  ")
+        let mut crumb = parts.join("  ›  ");
+        if self.is_in_transient_folder() {
+            crumb.push_str("  ·  Live");
+        }
+        crumb
     }
 
     pub fn is_folder_swipe_exit(&self, folder_id: &str) -> bool {
+        if let Some(tf) = self.transient_folders.get(folder_id) {
+            return tf.slide_to_exit;
+        }
         self.swipe_exit_folders.contains(folder_id)
     }
 
     pub fn is_current_folder_swipe_exit(&self) -> bool {
         self.current_folder_id()
-            .map(|fid| self.swipe_exit_folders.contains(fid))
+            .map(|fid| self.is_folder_swipe_exit(fid))
             .unwrap_or(false)
     }
 
@@ -543,10 +601,226 @@ impl Profile {
     pub fn exit_folder(&mut self) -> bool {
         if let Some((fid, _)) = self.folder_stack.pop() {
             self.folder_page_indices.remove(&fid);
+            if !self.folder_stack.iter().any(|(id, _)| id == &fid) {
+                self.transient_folders.remove(&fid);
+            }
             true
         } else {
             false
         }
+    }
+
+    pub fn clear_folder_navigation(&mut self) {
+        self.folder_stack.clear();
+        self.folder_page_indices.clear();
+        self.transient_folders.clear();
+    }
+
+    /// Opens (or refreshes in place) a transient, runtime-only dynamic folder owned by a plugin.
+    /// Returns `Ok(true)` if an already-open folder with the same `folder_id` was refreshed in place,
+    /// or `Ok(false)` if a new folder frame was pushed onto `folder_stack`.
+    pub fn open_transient_folder(
+        &mut self,
+        folder_id: String,
+        folder_name: String,
+        owner_plugin_id: String,
+        owner_plugin_name: String,
+        mut pages: Vec<Page>,
+        slide_to_exit: bool,
+    ) -> Result<bool, &'static str> {
+        let effective_slide = slide_to_exit && self.device_kind.has_touchscreen();
+        if pages.is_empty() {
+            pages.push(Page::new(0));
+        }
+        pages.truncate(10);
+        for (idx, pg) in pages.iter_mut().enumerate() {
+            pg.id = idx;
+            if is_default_page_name(&pg.name) {
+                pg.name = format!("Page {}", idx + 1);
+            }
+            if effective_slide {
+                pg.keys.retain(|_, a| a.action_id != "ballista.folder_back");
+            } else {
+                pg.keys.insert(0, make_folder_back_key());
+            }
+        }
+        let clean_name = if folder_name.trim().is_empty() {
+            owner_plugin_name.clone()
+        } else {
+            folder_name.trim().to_string()
+        };
+
+        // Live in-place refresh when this transient folder is already open on the stack
+        if let Some(existing) = self.transient_folders.get_mut(&folder_id) {
+            if existing.owner_plugin_id != owner_plugin_id {
+                return Err("transient folder owned by another plugin");
+            }
+            let page_count = pages.len();
+            existing.pages = pages;
+            existing.slide_to_exit = effective_slide;
+            existing.owner_plugin_name = owner_plugin_name;
+            if let Some(entry) = self.folder_stack.iter_mut().find(|(id, _)| id == &folder_id) {
+                entry.1 = clean_name;
+            }
+            let cur_idx = self
+                .folder_page_indices
+                .get(&folder_id)
+                .copied()
+                .unwrap_or(0)
+                .min(page_count.saturating_sub(1));
+            self.folder_page_indices.insert(folder_id, cur_idx);
+            return Ok(true);
+        }
+
+        let current_transient_depth = self
+            .folder_stack
+            .iter()
+            .filter(|(id, _)| self.transient_folders.contains_key(id))
+            .count();
+        if current_transient_depth >= MAX_TRANSIENT_FOLDER_DEPTH {
+            return Err("maximum nested transient folder depth reached");
+        }
+
+        self.transient_folders.insert(
+            folder_id.clone(),
+            TransientFolder {
+                owner_plugin_id,
+                owner_plugin_name,
+                pages,
+                slide_to_exit: effective_slide,
+            },
+        );
+        self.folder_page_indices.insert(folder_id.clone(), 0);
+        self.folder_stack.push((folder_id, clean_name));
+        Ok(false)
+    }
+
+    /// Closes the active transient folder if it is owned by `owner_plugin_id` (and matches
+    /// `folder_id` when specified).
+    pub fn close_transient_folder(
+        &mut self,
+        owner_plugin_id: &str,
+        folder_id: Option<&str>,
+    ) -> bool {
+        let Some(top_fid) = self.current_folder_id().map(|s| s.to_string()) else {
+            return false;
+        };
+        if let Some(want) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if top_fid != want {
+                return false;
+            }
+        }
+        let owned = self
+            .transient_folders
+            .get(&top_fid)
+            .is_some_and(|tf| tf.owner_plugin_id == owner_plugin_id);
+        if !owned {
+            return false;
+        }
+        self.exit_folder()
+    }
+
+    /// Atomically replaces `target_key` on the active persistent page with a real `ballista.folder`
+    /// pre-populated with `pages`, optionally opening it immediately (zero Ballista restart!).
+    /// Refused if currently inside a transient folder or if `target_key` is out of bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_populated_folder(
+        &mut self,
+        target_key: usize,
+        folder_name: String,
+        folder_color: Option<String>,
+        icon_path: Option<String>,
+        icon_scale: Option<u32>,
+        mut pages: Vec<Page>,
+        slide_to_exit: bool,
+        open_immediately: bool,
+    ) -> Option<String> {
+        if self.is_in_transient_folder() || target_key >= self.device_kind.total_keys() {
+            return None;
+        }
+        if self.current_page().is_none() {
+            return None;
+        }
+
+        let effective_slide = slide_to_exit && self.device_kind.has_touchscreen();
+        let fid = glib::uuid_string_random().to_string();
+        let clean_name = if folder_name.trim().is_empty() {
+            "Folder".to_string()
+        } else {
+            folder_name.trim().to_string()
+        };
+
+        if pages.is_empty() {
+            pages.push(Page::new(0));
+        }
+        pages.truncate(10);
+        for (idx, pg) in pages.iter_mut().enumerate() {
+            pg.id = idx;
+            if is_default_page_name(&pg.name) {
+                pg.name = format!("Page {}", idx + 1);
+            }
+            if effective_slide {
+                pg.keys.retain(|_, a| a.action_id != "ballista.folder_back");
+            } else {
+                pg.keys.insert(0, make_folder_back_key());
+            }
+        }
+
+        let mut pages_iter = pages.into_iter();
+        let first_pg = pages_iter.next().unwrap_or_else(|| Page::new(0));
+        let extra_pgs: Vec<Page> = pages_iter.collect();
+
+        self.folders.insert(fid.clone(), first_pg);
+        if !extra_pgs.is_empty() {
+            self.folder_extra_pages.insert(fid.clone(), extra_pgs);
+        }
+        if effective_slide {
+            self.swipe_exit_folders.insert(fid.clone());
+        }
+
+        let mut folder_key = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.folder",
+            "Folder",
+        );
+        folder_key.appearance.title = clean_name.clone();
+        folder_key.appearance.show_title = true;
+        if let Some(icon) = icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            folder_key.appearance.icon_path = Some(icon.to_string());
+            folder_key.appearance.custom_icon_override = true;
+        }
+        if let Some(scale) = icon_scale {
+            folder_key.appearance.icon_scale = scale.clamp(20, 100);
+        }
+        if let Some(st0) = folder_key.states.first_mut() {
+            *st0 = folder_key.appearance.clone();
+        }
+        folder_key
+            .raw_settings
+            .insert("folder_id".into(), serde_json::json!(fid));
+        folder_key
+            .raw_settings
+            .insert("folder_name".into(), serde_json::json!(clean_name));
+        if let Some(col) = folder_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            folder_key
+                .raw_settings
+                .insert("folder_color".into(), serde_json::json!(col));
+        }
+        if effective_slide {
+            folder_key
+                .raw_settings
+                .insert("slide_to_exit".into(), serde_json::json!(true));
+        }
+
+        if let Some(page) = self.current_page_mut() {
+            page.keys.insert(target_key, folder_key);
+        }
+        self.normalize_pages();
+        if open_immediately {
+            self.enter_folder(&fid, &clean_name);
+        }
+        Some(fid)
     }
 
     /// Ensures all top-level and folder pages have sequential 0-based `id`s and that auto-generated
@@ -637,7 +911,7 @@ impl Profile {
     /// Renames page `idx` in the active navigation context (top-level or folder page).
     /// Empty names fall back to `"Page N"`.
     pub fn rename_page_at(&mut self, idx: usize, name: &str) -> bool {
-        if idx >= self.active_pages_len() {
+        if self.is_in_transient_folder() || idx >= self.active_pages_len() {
             return false;
         }
         let trimmed = name.trim();
@@ -658,7 +932,7 @@ impl Profile {
 
     /// Sets whether page `idx` hides its custom name label above the deck grid.
     pub fn set_page_hide_name_label_at(&mut self, idx: usize, hide: bool) -> bool {
-        if idx >= self.active_pages_len() {
+        if self.is_in_transient_folder() || idx >= self.active_pages_len() {
             return false;
         }
         let Some(pg) = self.active_page_mut(idx) else {
@@ -700,7 +974,7 @@ impl Profile {
         mode: PageWallpaperMode,
         dim: u8,
     ) -> bool {
-        if idx >= self.active_pages_len() {
+        if self.is_in_transient_folder() || idx >= self.active_pages_len() {
             return false;
         }
         let kind = self.device_kind;
@@ -745,6 +1019,9 @@ impl Profile {
     /// Adds a new page (up to 10 max) inside the current Folder when navigated into one,
     /// or adds a new top-level page otherwise. New folder pages auto-populate Key 0 with Back.
     pub fn add_page(&mut self) -> Option<usize> {
+        if self.is_in_transient_folder() {
+            return None;
+        }
         if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
             let count = self.folder_page_count(&fid);
             if count == 0 || count >= 10 {
@@ -766,8 +1043,7 @@ impl Profile {
         if self.pages.len() >= 10 {
             return None; // Limit to 10 pages max
         }
-        self.folder_stack.clear();
-        self.folder_page_indices.clear();
+        self.clear_folder_navigation();
         let new_id = self.pages.len();
         self.pages.push(Page::new(new_id));
         self.current_page_idx = new_id;
@@ -779,6 +1055,9 @@ impl Profile {
     /// preserving at least 1 page, adjusting the active page index cleanly,
     /// and pruning any folder trees that become unreferenced.
     pub fn remove_page_at(&mut self, idx: usize) -> bool {
+        if self.is_in_transient_folder() {
+            return false;
+        }
         let total = self.active_pages_len();
         if idx >= total || total <= 1 {
             return false;
@@ -817,8 +1096,7 @@ impl Profile {
         }
 
         let cur = self.current_page_idx;
-        self.folder_stack.clear();
-        self.folder_page_indices.clear();
+        self.clear_folder_navigation();
         self.pages.remove(idx);
         self.current_page_idx = if idx < cur {
             cur - 1
@@ -993,14 +1271,16 @@ impl Profile {
 
         let insert_idx = idx + 1;
         if let Some(fid) = cur_fid {
+            if self.transient_folders.contains_key(&fid) {
+                return None;
+            }
             self.folder_extra_pages
                 .entry(fid.clone())
                 .or_default()
                 .insert(insert_idx - 1, dup);
             self.folder_page_indices.insert(fid, insert_idx);
         } else {
-            self.folder_stack.clear();
-            self.folder_page_indices.clear();
+            self.clear_folder_navigation();
             self.pages.insert(insert_idx, dup);
             self.current_page_idx = insert_idx;
         }
@@ -1012,7 +1292,7 @@ impl Profile {
     /// `entry`, switches active view to `idx`, and prunes any replaced folder trees.
     /// Preserves the destination page's existing name.
     pub fn paste_page_at(&mut self, idx: usize, entry: &PageClipboardEntry) -> bool {
-        if idx >= self.active_pages_len() {
+        if self.is_in_transient_folder() || idx >= self.active_pages_len() {
             return false;
         }
         let old_folder_ids = self
@@ -1065,8 +1345,7 @@ impl Profile {
             if self.current_page_idx == idx && self.folder_stack.is_empty() {
                 return false;
             }
-            self.folder_stack.clear();
-            self.folder_page_indices.clear();
+            self.clear_folder_navigation();
             self.current_page_idx = idx;
             true
         } else {
@@ -1078,7 +1357,7 @@ impl Profile {
     /// (top-level pages or multi-page folder), keeping the viewed page content anchored and
     /// normalizing sequential page IDs and default `"Page N"` names.
     pub fn move_page(&mut self, from: usize, to: usize) -> bool {
-        if from == to {
+        if self.is_in_transient_folder() || from == to {
             return false;
         }
         if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
@@ -1850,8 +2129,7 @@ impl ProfileStore {
     pub fn reset_startup_pages(&mut self) {
         for prof in &mut self.profiles {
             prof.current_page_idx = 0;
-            prof.folder_stack.clear();
-            prof.folder_page_indices.clear();
+            prof.clear_folder_navigation();
         }
     }
 
@@ -3248,5 +3526,195 @@ mod tests {
             &aliases,
         );
         assert!(m_self.is_none());
+    }
+
+    #[test]
+    fn transient_plugin_folders_support_live_refresh_pagination_readonly_and_cleanup() {
+        let mut prof = Profile::new_for_device("Home", DeviceKind::StreamDeckPlus);
+        let mut pg0 = Page::new(0);
+        pg0.keys.insert(
+            1,
+            KeyAction::new("com_dev_HA", "Home Assistant", "com_dev_HA::Light", "Ceiling"),
+        );
+        let mut pg1 = Page::new(1);
+        pg1.keys.insert(
+            1,
+            KeyAction::new("com_dev_HA", "Home Assistant", "com_dev_HA::Light", "Hallway"),
+        );
+
+        // Open 2-page transient folder (Back auto-placed at Key 0 on both pages)
+        let refreshed = prof
+            .open_transient_folder(
+                "room:living".into(),
+                "Living Room".into(),
+                "com_dev_HA".into(),
+                "Home Assistant".into(),
+                vec![pg0, pg1],
+                false,
+            )
+            .expect("open transient folder");
+        assert!(!refreshed);
+        assert!(prof.is_in_folder());
+        assert!(prof.is_in_transient_folder());
+        assert_eq!(prof.active_pages_len(), 2);
+        assert_eq!(prof.folder_breadcrumb(), "Page 1  ›  Living Room  ·  Live");
+        assert_eq!(
+            prof.current_page().unwrap().keys.get(&0).map(|a| a.action_id.as_str()),
+            Some("ballista.folder_back")
+        );
+
+        // Flip to Page 2 inside transient folder
+        assert!(prof.next_page());
+        assert_eq!(prof.active_page_idx(), 1);
+        assert_eq!(
+            prof.current_page().unwrap().keys.get(&1).map(|a| a.action_name.as_str()),
+            Some("Hallway")
+        );
+
+        // Read-only guards inside transient folder
+        assert!(prof.add_page().is_none());
+        assert!(!prof.remove_page_at(0));
+        assert!(!prof.rename_page_at(0, "Hacked"));
+        assert!(!prof.move_page(0, 1));
+        assert!(prof
+            .create_populated_folder(1, "No".into(), None, None, None, vec![], false, false)
+            .is_none());
+
+        // Never serialized to profiles.json!
+        let serialized = serde_json::to_string(&prof).expect("serialize profile");
+        assert!(!serialized.contains("room:living"));
+        assert!(!serialized.contains("transient_folders"));
+
+        // Different plugin cannot hijack or close this transient folder
+        assert!(prof
+            .open_transient_folder(
+                "room:living".into(),
+                "Hijack".into(),
+                "com_other_Plugin".into(),
+                "Other".into(),
+                vec![Page::new(0)],
+                false,
+            )
+            .is_err());
+        assert!(!prof.close_transient_folder("com_other_Plugin", Some("room:living")));
+
+        // Live in-place refresh by owner updates pages and clamps active page index cleanly
+        let mut updated_pg = Page::new(0);
+        updated_pg.keys.insert(
+            2,
+            KeyAction::new("com_dev_HA", "Home Assistant", "com_dev_HA::Light", "New Bulb"),
+        );
+        let was_refresh = prof
+            .open_transient_folder(
+                "room:living".into(),
+                "Living Room (Updated)".into(),
+                "com_dev_HA".into(),
+                "Home Assistant".into(),
+                vec![updated_pg],
+                true,
+            )
+            .expect("live refresh");
+        assert!(was_refresh);
+        assert_eq!(prof.active_pages_len(), 1);
+        assert_eq!(prof.active_page_idx(), 0);
+        assert!(prof.is_current_folder_swipe_exit());
+        assert!(!prof.current_page().unwrap().keys.contains_key(&0)); // slide_to_exit hides Back on SD+
+        assert_eq!(
+            prof.current_page().unwrap().keys.get(&2).map(|a| a.action_name.as_str()),
+            Some("New Bulb")
+        );
+
+        // Close cleans up transient_folders completely
+        assert!(prof.close_transient_folder("com_dev_HA", Some("room:living")));
+        assert!(!prof.is_in_folder());
+        assert!(!prof.is_in_transient_folder());
+        assert!(prof.transient_folders.is_empty());
+
+        // Enforce MAX_TRANSIENT_FOLDER_DEPTH
+        for i in 0..MAX_TRANSIENT_FOLDER_DEPTH {
+            assert!(prof
+                .open_transient_folder(
+                    format!("nest:{i}"),
+                    format!("Level {i}"),
+                    "com_dev_HA".into(),
+                    "Home Assistant".into(),
+                    vec![Page::new(0)],
+                    false,
+                )
+                .is_ok());
+        }
+        assert!(prof
+            .open_transient_folder(
+                "nest:overflow".into(),
+                "Too Deep".into(),
+                "com_dev_HA".into(),
+                "Home Assistant".into(),
+                vec![Page::new(0)],
+                false,
+            )
+            .is_err());
+        prof.clear_folder_navigation();
+        assert!(prof.transient_folders.is_empty());
+    }
+
+    #[test]
+    fn create_populated_folder_replaces_key_with_persistent_folder_and_opens() {
+        let mut prof = Profile::new_for_device("Main", DeviceKind::StreamDeckPlus);
+        prof.pages[0].keys.insert(
+            5,
+            KeyAction::new("com_dev_Mon", "Monitors", "com_dev_Mon::Setup", "Monitors"),
+        );
+
+        let mut pg0 = Page::new(0);
+        pg0.keys.insert(
+            1,
+            KeyAction::new("com_dev_Mon", "Monitors", "com_dev_Mon::Switch", "Left"),
+        );
+        let mut pg1 = Page::new(1);
+        pg1.keys.insert(
+            1,
+            KeyAction::new("com_dev_Mon", "Monitors", "com_dev_Mon::Switch", "Right"),
+        );
+
+        let fid = prof
+            .create_populated_folder(
+                5,
+                "Monitors".into(),
+                Some("#4da3ff".into()),
+                Some("/tmp/mon.png".into()),
+                Some(80),
+                vec![pg0, pg1],
+                false,
+                true,
+            )
+            .expect("create persistent folder");
+
+        // Opened immediately as a real persistent (non-transient) folder with 2 pages & Back on Key 0
+        assert!(prof.is_in_folder());
+        assert!(!prof.is_in_transient_folder());
+        assert_eq!(prof.active_pages_len(), 2);
+        assert_eq!(
+            prof.current_page().unwrap().keys.get(&0).map(|a| a.action_id.as_str()),
+            Some("ballista.folder_back")
+        );
+        assert_eq!(
+            prof.current_page().unwrap().keys.get(&1).map(|a| a.action_name.as_str()),
+            Some("Left")
+        );
+
+        // Parent slot 5 was replaced with a real ballista.folder pointing to `fid`
+        assert!(prof.exit_folder());
+        let parent_key = prof.pages[0].keys.get(&5).expect("parent folder key");
+        assert_eq!(parent_key.action_id, "ballista.folder");
+        assert_eq!(parent_key.raw_settings["folder_id"], fid);
+        assert_eq!(parent_key.appearance.icon_path.as_deref(), Some("/tmp/mon.png"));
+        assert_eq!(parent_key.appearance.icon_scale, 80);
+        assert!(parent_key.appearance.custom_icon_override);
+
+        // Round-trips cleanly through JSON serialization
+        let json = serde_json::to_string(&prof).expect("serialize");
+        let restored: Profile = serde_json::from_str(&json).expect("deserialize");
+        assert!(restored.folders.contains_key(&fid));
+        assert_eq!(restored.folder_extra_pages[&fid].len(), 1);
     }
 }

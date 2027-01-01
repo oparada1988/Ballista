@@ -3288,6 +3288,10 @@ impl MainWindow {
             let persist_assign = persist_profiles.clone();
 
             Rc::new(move |mut target, sel, mut select_in_ui| {
+                // Transient plugin-managed live folders are read-only on the canvas
+                if prof_assign.borrow().is_in_transient_folder() {
+                    return;
+                }
                 // Enforce Action Button Type Exclusivity (`TargetCaps`):
                 // - Direct drag-and-drop onto an incompatible slot is refused cleanly.
                 // - Right-click "Add" auto-targets a compatible slot on the active deck when available.
@@ -3908,6 +3912,8 @@ impl MainWindow {
                 let mut gui_inspector_full_refresh = false;
                 let mut need_persist_gui = false;
                 let mut need_persist_bg = false;
+                let mut folder_nav_syncs: HashMap<String, (Option<ConnectedDevice>, Profile, bool)> =
+                    HashMap::new();
                 let mut dirty_hw_slots: HashMap<
                     String,
                     (ConnectedDevice, Profile, std::collections::HashSet<String>),
@@ -3919,6 +3925,7 @@ impl MainWindow {
                 let mut latest_live_frames: HashMap<
                     String,
                     (
+                        Option<String>,
                         std::sync::Arc<Vec<u8>>,
                         u32,
                         u32,
@@ -3942,7 +3949,10 @@ impl MainWindow {
 
                 for event in batch {
                     let mut apply_bridge_slot_update =
-                        |raw_slot: &str, mutator: &mut dyn FnMut(&mut KeyAction) -> bool, push_hw: bool| {
+                        |raw_slot: &str,
+                         expected_plugin_id: Option<&str>,
+                         mutator: &mut dyn FnMut(&mut KeyAction) -> bool,
+                         push_hw: bool| {
                             let active_gui_key = active_device_key_for(
                                 &devs_bridge,
                                 &act_bridge,
@@ -3972,6 +3982,7 @@ impl MainWindow {
 
                             if is_gui {
                                 let mut prof = prof_bridge.borrow_mut();
+                                let in_transient = prof.is_in_transient_folder();
                                 if let Some(page) = prof.current_page_mut() {
                                     // Cross-page guard: only mutate an existing non-system plugin action on
                                     // the currently active page (never create ghost keys on an empty page!).
@@ -3981,7 +3992,11 @@ impl MainWindow {
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     };
                                     if let Some(action) = existing {
-                                        if !action.plugin_id.is_empty() && action.plugin_id != "system" {
+                                        if !action.plugin_id.is_empty()
+                                            && action.plugin_id != "system"
+                                            && expected_plugin_id
+                                                .is_none_or(|pid| pid.is_empty() || action.plugin_id == pid)
+                                        {
                                             updated = mutator(action);
                                         }
                                     }
@@ -3991,7 +4006,9 @@ impl MainWindow {
                                 }
                                 drop(prof);
                                 if updated {
-                                    need_persist_gui = true;
+                                    if !in_transient {
+                                        need_persist_gui = true;
+                                    }
                                     if push_hw {
                                         gui_visual_dirty = true;
                                         if target == *insp_bridge.current_target.borrow() {
@@ -4001,12 +4018,14 @@ impl MainWindow {
                                 }
                             } else {
                                 let mut list = profs_bridge.borrow_mut();
+                                let mut in_transient = false;
                                 if let Some(p_idx) = find_profile_idx_for_device(
                                     &list,
                                     &act_by_dev_bridge.borrow(),
                                     &dkey,
                                     target_kind,
                                 ) {
+                                    in_transient = list[p_idx].is_in_transient_folder();
                                     if let Some(page) = list[p_idx].current_page_mut() {
                                         let existing = match target {
                                             InspectorTarget::Key(k) => page.keys.get_mut(&k),
@@ -4014,7 +4033,11 @@ impl MainWindow {
                                             InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                         };
                                         if let Some(action) = existing {
-                                            if !action.plugin_id.is_empty() && action.plugin_id != "system" {
+                                            if !action.plugin_id.is_empty()
+                                                && action.plugin_id != "system"
+                                                && expected_plugin_id
+                                                    .is_none_or(|pid| pid.is_empty() || action.plugin_id == pid)
+                                            {
                                                 updated = mutator(action);
                                             }
                                         }
@@ -4024,7 +4047,7 @@ impl MainWindow {
                                     }
                                 }
                                 drop(list);
-                                if updated {
+                                if updated && !in_transient {
                                     need_persist_bg = true;
                                 }
                             }
@@ -4321,6 +4344,7 @@ impl MainWindow {
                         }
                         crate::core::plugin_bridge::BridgeEvent::DecodedFrame {
                             slot,
+                            plugin_id,
                             width,
                             height,
                             region,
@@ -4356,14 +4380,19 @@ impl MainWindow {
                                 );
                                 if is_mirrored {
                                     let parent_scoped = scoped_bridge_slot(dkey, parent_base_slot);
-                                    latest_live_frames.insert(parent_scoped, (rgba, width, height, region, transition));
+                                    latest_live_frames.insert(
+                                        parent_scoped,
+                                        (None, rgba, width, height, region, transition),
+                                    );
                                 }
                             } else {
-                                latest_live_frames.insert(slot, (rgba, width, height, region, transition));
+                                latest_live_frames
+                                    .insert(slot, (plugin_id, rgba, width, height, region, transition));
                             }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetMedia {
                             slot,
+                            plugin_id,
                             media_path,
                             size,
                             state,
@@ -4388,9 +4417,10 @@ impl MainWindow {
                             let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
 
                             // Handle virtual Multi-Action step media (cache per-state + mirror active state onto parent key)
-                            let (effective_slot, effective_state) = if let Some((parent_base_slot, step_id)) =
-                                MultiActionStep::parse_virtual_multi_slot(base_slot)
-                            {
+                            let (effective_slot, effective_state, media_expected_pid) =
+                                if let Some((parent_base_slot, step_id)) =
+                                    MultiActionStep::parse_virtual_multi_slot(base_slot)
+                                {
                                 let vslot = scoped_bridge_slot(&dkey, base_slot);
                                 let matches_active_state = MULTI_VIRTUAL_VISUALS.with(|m| {
                                     let mut map = m.borrow_mut();
@@ -4422,9 +4452,9 @@ impl MainWindow {
                                 if !is_mirrored || !matches_active_state {
                                     continue;
                                 }
-                                (scoped_bridge_slot(&dkey, parent_base_slot), None)
+                                (scoped_bridge_slot(&dkey, parent_base_slot), None, None)
                             } else {
-                                (slot.clone(), state)
+                                (slot.clone(), state, plugin_id.as_deref())
                             };
                             let (_, eff_base) = split_bridge_slot(&effective_slot);
                             if eff_base == "touchscreen" {
@@ -4459,6 +4489,7 @@ impl MainWindow {
                             let mut did_active_media_change = false;
                             apply_bridge_slot_update(
                                 &effective_slot,
+                                media_expected_pid,
                                 &mut |action| {
                                     if action.states.is_empty() {
                                         action.states.push(action.appearance.clone());
@@ -4681,6 +4712,7 @@ impl MainWindow {
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetLabel {
                             slot,
+                            plugin_id,
                             text,
                             position,
                             color,
@@ -4706,6 +4738,7 @@ impl MainWindow {
                             let mut active_state_changed = false;
                             apply_bridge_slot_update(
                                 &slot,
+                                plugin_id.as_deref(),
                                 &mut |action| {
                                     let title_editable = nh_bridge.is_title_editable(
                                         &action.plugin_id,
@@ -4754,7 +4787,11 @@ impl MainWindow {
                                 }
                             }
                         }
-                        crate::core::plugin_bridge::BridgeEvent::SetState { slot, state } => {
+                        crate::core::plugin_bridge::BridgeEvent::SetState {
+                            slot,
+                            plugin_id,
+                            state,
+                        } => {
                             let active_gui_key = active_device_key_for(
                                 &devs_bridge,
                                 &act_bridge,
@@ -4790,6 +4827,7 @@ impl MainWindow {
                                         .and_then(super::canvas::file_content_stamp);
                                     apply_bridge_slot_update(
                                         &parent_scoped,
+                                        None,
                                         &mut |action| {
                                             if action.states.is_empty() {
                                                 action.states.push(action.appearance.clone());
@@ -4826,6 +4864,7 @@ impl MainWindow {
                             } else {
                                 apply_bridge_slot_update(
                                     &slot,
+                                    plugin_id.as_deref(),
                                     &mut |action| {
                                         if state < action.states.len() && state != action.current_state {
                                             action.set_active_state(state);
@@ -4838,7 +4877,11 @@ impl MainWindow {
                                 );
                             }
                         }
-                        crate::core::plugin_bridge::BridgeEvent::SetSettings { slot, settings } => {
+                        crate::core::plugin_bridge::BridgeEvent::SetSettings {
+                            slot,
+                            plugin_id,
+                            settings,
+                        } => {
                             let active_gui_key = active_device_key_for(
                                 &devs_bridge,
                                 &act_bridge,
@@ -4911,6 +4954,7 @@ impl MainWindow {
                             } else {
                                 apply_bridge_slot_update(
                                     &slot,
+                                    plugin_id.as_deref(),
                                     &mut |action| {
                                         let mut changed = false;
                                         for (k, v) in &settings {
@@ -4947,10 +4991,18 @@ impl MainWindow {
                             pm_bridge.borrow().bridge.sync_plugin_icon_theme(&plugin_id);
                             gui_preview_dirty = true;
                         }
-                        crate::core::plugin_bridge::BridgeEvent::ActionConfigRows { slot, rows } => {
+                        crate::core::plugin_bridge::BridgeEvent::ActionConfigRows {
+                            slot,
+                            rows,
+                            ..
+                        } => {
                             latest_config_rows.insert(slot, rows);
                         }
-                        crate::core::plugin_bridge::BridgeEvent::SetBackgroundColor { slot, color } => {
+                        crate::core::plugin_bridge::BridgeEvent::SetBackgroundColor {
+                            slot,
+                            plugin_id,
+                            color,
+                        } => {
                             let hex_color = parse_bridge_color(&color);
                             let active_gui_key = active_device_key_for(
                                 &devs_bridge,
@@ -4959,7 +5011,7 @@ impl MainWindow {
                             );
                             let (opt_dkey, base_slot) = split_bridge_slot(&slot);
                             let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
-                            let effective_slot = if let Some((parent_base_slot, step_id)) =
+                            let (effective_slot, bg_expected_pid) = if let Some((parent_base_slot, step_id)) =
                                 MultiActionStep::parse_virtual_multi_slot(base_slot)
                             {
                                 let vslot = scoped_bridge_slot(&dkey, base_slot);
@@ -4979,12 +5031,13 @@ impl MainWindow {
                                 if !is_mirrored {
                                     continue;
                                 }
-                                scoped_bridge_slot(&dkey, parent_base_slot)
+                                (scoped_bridge_slot(&dkey, parent_base_slot), None)
                             } else {
-                                slot.clone()
+                                (slot.clone(), plugin_id.as_deref())
                             };
                             apply_bridge_slot_update(
                                 &effective_slot,
+                                bg_expected_pid,
                                 &mut |action| {
                                     if action.active_appearance().custom_icon_override {
                                         return false;
@@ -5156,6 +5209,339 @@ impl MainWindow {
                                 pm_pick.borrow().bridge.send_file_picked(&slot_pick, chosen);
                             });
                         }
+                        crate::core::plugin_bridge::BridgeEvent::OpenFolder {
+                            sender_plugin_id,
+                            slot,
+                            folder_id,
+                            folder_name,
+                            slide_to_exit,
+                            pages,
+                            items,
+                            dials,
+                            touchscreen,
+                        } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| active_gui_key.clone());
+                            let is_gui = dkey == active_gui_key;
+                            let target_dev = devs_bridge
+                                .borrow()
+                                .iter()
+                                .find(|d| d.stable_key() == dkey)
+                                .cloned();
+                            let target_kind = target_dev
+                                .as_ref()
+                                .map(|d| d.kind)
+                                .unwrap_or_else(|| prof_bridge.borrow().device_kind);
+                            let target = parse_slot_target(base_slot);
+                            let eff_fid = folder_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    format!("transient:{}", glib::uuid_string_random())
+                                });
+
+                            let authorized_on_prof = |prof: &Profile| -> bool {
+                                if prof.has_open_transient_folder(&eff_fid, &sender_plugin_id) {
+                                    return true;
+                                }
+                                get_target_ref(prof, target)
+                                    .is_some_and(|a| a.plugin_id == sender_plugin_id)
+                            };
+
+                            let is_allowed = if is_gui {
+                                authorized_on_prof(&prof_bridge.borrow())
+                            } else {
+                                let list = profs_bridge.borrow();
+                                find_profile_idx_for_device(
+                                    &list,
+                                    &act_by_dev_bridge.borrow(),
+                                    &dkey,
+                                    target_kind,
+                                )
+                                .is_some_and(|idx| authorized_on_prof(&list[idx]))
+                            };
+
+                            if !is_allowed {
+                                tracing::warn!(
+                                    "Rejected open_folder from '{}' on slot '{}': slot not owned on active page and folder_id '{}' not open",
+                                    sender_plugin_id,
+                                    slot,
+                                    eff_fid
+                                );
+                            } else {
+                                let (owner_name, built_res) = {
+                                    let pm = pm_bridge.borrow();
+                                    (
+                                        pm.plugin_display_name(&sender_plugin_id),
+                                        pm.build_plugin_folder_pages(
+                                            &sender_plugin_id,
+                                            target_kind,
+                                            &pages,
+                                            &items,
+                                            &dials,
+                                            touchscreen.as_ref(),
+                                            slide_to_exit,
+                                        ),
+                                    )
+                                };
+                                match built_res {
+                                    Ok(built_pages) => {
+                                        let mut updated_snap: Option<Profile> = None;
+                                        if is_gui {
+                                            let mut prof = prof_bridge.borrow_mut();
+                                            match prof.open_transient_folder(
+                                                eff_fid,
+                                                folder_name,
+                                                sender_plugin_id.clone(),
+                                                owner_name,
+                                                built_pages,
+                                                slide_to_exit,
+                                            ) {
+                                                Ok(_) => updated_snap = Some(prof.clone()),
+                                                Err(e) => tracing::warn!(
+                                                    "open_folder rejected for '{}': {}",
+                                                    sender_plugin_id,
+                                                    e
+                                                ),
+                                            }
+                                        } else {
+                                            let mut list = profs_bridge.borrow_mut();
+                                            if let Some(p_idx) = find_profile_idx_for_device(
+                                                &list,
+                                                &act_by_dev_bridge.borrow(),
+                                                &dkey,
+                                                target_kind,
+                                            ) {
+                                                match list[p_idx].open_transient_folder(
+                                                    eff_fid,
+                                                    folder_name,
+                                                    sender_plugin_id.clone(),
+                                                    owner_name,
+                                                    built_pages,
+                                                    slide_to_exit,
+                                                ) {
+                                                    Ok(_) => updated_snap = Some(list[p_idx].clone()),
+                                                    Err(e) => tracing::warn!(
+                                                        "open_folder rejected for '{}': {}",
+                                                        sender_plugin_id,
+                                                        e
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                        if let Some(snap) = updated_snap {
+                                            folder_nav_syncs.insert(dkey, (target_dev, snap, is_gui));
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        tracing::warn!("Rejected open_folder: {}", reason);
+                                    }
+                                }
+                            }
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::CloseFolder {
+                            sender_plugin_id,
+                            slot,
+                            folder_id,
+                        } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, _) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| active_gui_key.clone());
+                            let is_gui = dkey == active_gui_key;
+                            let target_dev = devs_bridge
+                                .borrow()
+                                .iter()
+                                .find(|d| d.stable_key() == dkey)
+                                .cloned();
+                            let target_kind = target_dev
+                                .as_ref()
+                                .map(|d| d.kind)
+                                .unwrap_or_else(|| prof_bridge.borrow().device_kind);
+                            let mut updated_snap: Option<Profile> = None;
+                            if is_gui {
+                                let mut prof = prof_bridge.borrow_mut();
+                                if prof.close_transient_folder(&sender_plugin_id, folder_id.as_deref()) {
+                                    updated_snap = Some(prof.clone());
+                                }
+                            } else {
+                                let mut list = profs_bridge.borrow_mut();
+                                if let Some(p_idx) = find_profile_idx_for_device(
+                                    &list,
+                                    &act_by_dev_bridge.borrow(),
+                                    &dkey,
+                                    target_kind,
+                                ) {
+                                    if list[p_idx]
+                                        .close_transient_folder(&sender_plugin_id, folder_id.as_deref())
+                                    {
+                                        updated_snap = Some(list[p_idx].clone());
+                                    }
+                                }
+                            }
+                            if let Some(snap) = updated_snap {
+                                folder_nav_syncs.insert(dkey, (target_dev, snap, is_gui));
+                            }
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::CreateFolder {
+                            sender_plugin_id,
+                            slot,
+                            folder_name,
+                            folder_color,
+                            icon_path,
+                            icon_scale,
+                            slide_to_exit,
+                            open_immediately,
+                            pages,
+                            items,
+                            dials,
+                            touchscreen,
+                        } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| active_gui_key.clone());
+                            let is_gui = dkey == active_gui_key;
+                            let target_dev = devs_bridge
+                                .borrow()
+                                .iter()
+                                .find(|d| d.stable_key() == dkey)
+                                .cloned();
+                            let target_kind = target_dev
+                                .as_ref()
+                                .map(|d| d.kind)
+                                .unwrap_or_else(|| prof_bridge.borrow().device_kind);
+
+                            let target_key = match parse_slot_target(base_slot) {
+                                InspectorTarget::Key(k) => Some(k),
+                                _ => None,
+                            };
+
+                            if let Some(k) = target_key {
+                                let slot_owned_on_page = if is_gui {
+                                    let prof = prof_bridge.borrow();
+                                    !prof.is_in_transient_folder()
+                                        && prof
+                                            .current_page()
+                                            .and_then(|p| p.keys.get(&k))
+                                            .is_some_and(|a| a.plugin_id == sender_plugin_id)
+                                } else {
+                                    let list = profs_bridge.borrow();
+                                    find_profile_idx_for_device(
+                                        &list,
+                                        &act_by_dev_bridge.borrow(),
+                                        &dkey,
+                                        target_kind,
+                                    )
+                                    .is_some_and(|idx| {
+                                        let p = &list[idx];
+                                        !p.is_in_transient_folder()
+                                            && p.current_page()
+                                                .and_then(|pg| pg.keys.get(&k))
+                                                .is_some_and(|a| a.plugin_id == sender_plugin_id)
+                                    })
+                                };
+
+                                if !slot_owned_on_page {
+                                    tracing::warn!(
+                                        "Rejected create_folder from '{}' on slot '{}': key {} not owned on active persistent page",
+                                        sender_plugin_id,
+                                        slot,
+                                        k
+                                    );
+                                } else {
+                                    let built_res = pm_bridge.borrow().build_plugin_folder_pages(
+                                        &sender_plugin_id,
+                                        target_kind,
+                                        &pages,
+                                        &items,
+                                        &dials,
+                                        touchscreen.as_ref(),
+                                        slide_to_exit,
+                                    );
+                                    match built_res {
+                                        Ok(built_pages) => {
+                                            let mut updated_snap: Option<Profile> = None;
+                                            if is_gui {
+                                                let mut prof = prof_bridge.borrow_mut();
+                                                if prof
+                                                    .create_populated_folder(
+                                                        k,
+                                                        folder_name,
+                                                        folder_color,
+                                                        icon_path,
+                                                        icon_scale,
+                                                        built_pages,
+                                                        slide_to_exit,
+                                                        open_immediately,
+                                                    )
+                                                    .is_some()
+                                                {
+                                                    updated_snap = Some(prof.clone());
+                                                    need_persist_gui = true;
+                                                }
+                                            } else {
+                                                let mut list = profs_bridge.borrow_mut();
+                                                if let Some(p_idx) = find_profile_idx_for_device(
+                                                    &list,
+                                                    &act_by_dev_bridge.borrow(),
+                                                    &dkey,
+                                                    target_kind,
+                                                ) {
+                                                    if list[p_idx]
+                                                        .create_populated_folder(
+                                                            k,
+                                                            folder_name,
+                                                            folder_color,
+                                                            icon_path,
+                                                            icon_scale,
+                                                            built_pages,
+                                                            slide_to_exit,
+                                                            open_immediately,
+                                                        )
+                                                        .is_some()
+                                                    {
+                                                        updated_snap = Some(list[p_idx].clone());
+                                                        need_persist_bg = true;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(snap) = updated_snap {
+                                                folder_nav_syncs.insert(dkey, (target_dev, snap, is_gui));
+                                            }
+                                        }
+                                        Err(reason) => {
+                                            tracing::warn!("Rejected create_folder: {}", reason);
+                                        }
+                                    }
+                                }
+                            } else {
+                                tracing::warn!(
+                                    "Rejected create_folder from '{}' on non-key slot '{}'",
+                                    sender_plugin_id,
+                                    slot
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -5260,6 +5646,66 @@ impl MainWindow {
                     );
                 }
 
+                // Apply any plugin-triggered folder openings, live refreshes, closes, or creations
+                if !folder_nav_syncs.is_empty() {
+                    let active_gui_key = active_device_key_for(
+                        &devs_bridge,
+                        &act_bridge,
+                        prof_bridge.borrow().device_kind,
+                    );
+                    sync_available_decks_snapshot(
+                        &devs_bridge.borrow(),
+                        &profs_bridge.borrow(),
+                        &act_by_dev_bridge.borrow(),
+                        &active_gui_key,
+                        &prof_bridge.borrow(),
+                        &nh_bridge,
+                    );
+                    for (dkey, (dev_opt, prof_snap, is_gui)) in folder_nav_syncs {
+                        dirty_hw_slots.remove(&dkey);
+                        let p_names: Vec<String> = profs_bridge
+                            .borrow()
+                            .iter()
+                            .filter(|p| p.device_kind == prof_snap.device_kind)
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let b = WindowState::load_cached().brightness_for(&dkey);
+                        sync_device_runtime(
+                            &dkey,
+                            &prof_snap,
+                            p_names,
+                            b,
+                            &pm_bridge.borrow(),
+                            &nh_bridge,
+                        );
+                        if is_gui {
+                            if gui_window_open {
+                                canvas_bridge.render_profile_page(&prof_snap);
+                                let cur_target = *insp_bridge.current_target.borrow();
+                                insp_bridge.set_key_action(get_target_ref(&prof_snap, cur_target));
+                                insp_bridge.sync_page_header(&prof_snap);
+                            } else {
+                                stale_bridge.set(true);
+                            }
+                        }
+                        if let Some(dev) = dev_opt {
+                            let is_sleeping = sleep_decks_bridge
+                                .borrow()
+                                .get(&dkey)
+                                .copied()
+                                .unwrap_or(false);
+                            if !is_sleeping && !sys_sleep_bridge.get() && !locked_bridge.get() {
+                                hw_bridge.borrow().sync_hardware_page(
+                                    &dev.dev_path,
+                                    &dkey,
+                                    dev.kind,
+                                    &prof_snap,
+                                );
+                            }
+                        }
+                    }
+                }
+
                 // Non-blocking hardware push for ONLY the slots that actually changed
                 if !dirty_hw_slots.is_empty() {
                     let hw = hw_bridge.borrow();
@@ -5334,7 +5780,9 @@ impl MainWindow {
                     );
                     let cur_target = *insp_bridge.current_target.borrow();
                     let hw = hw_bridge.borrow();
-                    for (raw_slot, (rgba, width, height, region, transition)) in latest_live_frames {
+                    for (raw_slot, (frame_pid, rgba, width, height, region, transition)) in
+                        latest_live_frames
+                    {
                         let (opt_dkey, base_slot) = split_bridge_slot(&raw_slot);
                         let dkey = opt_dkey.unwrap_or(&active_gui_key);
                         let is_gui = dkey == active_gui_key;
@@ -5366,6 +5814,9 @@ impl MainWindow {
                                     .filter(|a| {
                                         !a.plugin_id.is_empty()
                                             && a.plugin_id != "system"
+                                            && frame_pid
+                                                .as_deref()
+                                                .is_none_or(|pid| pid.is_empty() || a.plugin_id == pid)
                                             && (target == InspectorTarget::Touchscreen
                                                 || !a.active_appearance().custom_icon_override)
                                     })
@@ -5407,6 +5858,9 @@ impl MainWindow {
                             .filter(|a| {
                                 !a.plugin_id.is_empty()
                                     && a.plugin_id != "system"
+                                    && frame_pid
+                                        .as_deref()
+                                        .is_none_or(|pid| pid.is_empty() || a.plugin_id == pid)
                                     && (target == InspectorTarget::Touchscreen
                                         || !a.active_appearance().custom_icon_override)
                             })
@@ -9445,14 +9899,15 @@ impl MainWindow {
 
         inspector.delete_button.connect_clicked(move |_| {
             let target = *insp_del_key.current_target.borrow();
-            // Protect a Folder's internal Back navigation key from accidental deletion
-            let is_protected_back = {
+            // Protect transient plugin-managed folders and a Folder's internal Back key from deletion
+            let is_protected = {
                 let prof = prof_del_key.borrow();
-                get_target_ref(&prof, target)
-                    .map(|a| a.action_id == "ballista.folder_back")
-                    .unwrap_or(false)
+                prof.is_in_transient_folder()
+                    || get_target_ref(&prof, target)
+                        .map(|a| a.action_id == "ballista.folder_back")
+                        .unwrap_or(false)
             };
-            if is_protected_back {
+            if is_protected {
                 return;
             }
             let dkey = active_device_key_for(&devs_del, &act_del, prof_del_key.borrow().device_kind);
@@ -9589,7 +10044,9 @@ impl MainWindow {
 
                 let check = {
                     let prof = prof_ps.borrow();
-                    if matches!(target, InspectorTarget::Dial(_))
+                    if prof.is_in_transient_folder() {
+                        Err("Live plugin folders are read-only")
+                    } else if matches!(target, InspectorTarget::Dial(_))
                         && prof.current_page().is_some_and(|p| p.has_touch_strip_action())
                     {
                         Err("Dials are controlled by the active Touch Strip action")
@@ -9988,6 +10445,9 @@ impl MainWindow {
                 // 1. Mutate profile page cleanly (Move if destination empty, Swap if occupied) with TargetCaps check
                 let (moved_to_action, swapped_from_action) = {
                     let mut prof = prof_mv.borrow_mut();
+                    if prof.is_in_transient_folder() {
+                        return;
+                    }
                     let Some(page) = prof.current_page_mut() else {
                         return;
                     };

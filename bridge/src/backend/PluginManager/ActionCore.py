@@ -76,6 +76,8 @@ class ActionCore(_RPYC_BASE):
 
         self._ballista_runner = getattr(deck_controller, "runner", None) if deck_controller else None
         self._ballista_slot = getattr(self, "_ballista_slot", None)
+        self._ballista_plugin_id = getattr(self, "_ballista_plugin_id", None)
+        self._ballista_removed: bool = False
         self._ballista_settings: dict = {}
         self._media_seq: int = 0
         self._last_temp_media_file: str = None
@@ -146,10 +148,18 @@ class ActionCore(_RPYC_BASE):
     def get_is_multi_action(self) -> bool:
         return False
 
+    def _is_ballista_slot_active(self) -> bool:
+        return bool(
+            self._ballista_runner is not None
+            and self._ballista_slot is not None
+            and not getattr(self, "_ballista_removed", False)
+            and self._ballista_runner.actions.get(self._ballista_slot) is self
+        )
+
     def get_is_present(self) -> bool:
         if self._ballista_runner is not None and self._ballista_slot is not None:
-            return self._ballista_runner.actions.get(self._ballista_slot) is self
-        return True
+            return self._is_ballista_slot_active()
+        return not getattr(self, "_ballista_removed", False)
 
     def get_own_action_index(self) -> int:
         return 0
@@ -180,8 +190,8 @@ class ActionCore(_RPYC_BASE):
 
     def set_settings(self, settings: dict):
         self._ballista_settings = settings if settings is not None else {}
-        if self._ballista_runner and self._ballista_slot is not None:
-            self._ballista_runner.emit_set_settings(self._ballista_slot, self._ballista_settings)
+        if self._is_ballista_slot_active():
+            self._ballista_runner.emit_set_settings(self._ballista_slot, self._ballista_settings, action=self)
 
     def connect(self, signal=None, callback=None):
         gl.signal_manager.connect_signal(signal=signal, callback=callback)
@@ -207,16 +217,16 @@ class ActionCore(_RPYC_BASE):
         return fallback if fallback is not None else key
 
     def set_background_color(self, color=None, update: bool = True):
-        if color is not None and self._ballista_runner and self._ballista_slot is not None:
-            self._ballista_runner.emit_set_background_color(self._ballista_slot, color)
+        if color is not None and self._is_ballista_slot_active():
+            self._ballista_runner.emit_set_background_color(self._ballista_slot, color, action=self)
 
     def show_error(self, duration: int = -1):
-        if self._ballista_runner and self._ballista_slot is not None:
-            self._ballista_runner.emit("show_error", {"slot": self._ballista_slot, "duration": duration})
+        if self._is_ballista_slot_active():
+            self._ballista_runner.emit_show_error(self._ballista_slot, duration=duration, action=self)
 
     def hide_error(self):
-        if self._ballista_runner and self._ballista_slot is not None:
-            self._ballista_runner.emit("hide_error", {"slot": self._ballista_slot})
+        if self._is_ballista_slot_active():
+            self._ballista_runner.emit_hide_error(self._ballista_slot, action=self)
 
     def show_overlay(self, image, duration: int = -1):
         if image is not None:
@@ -256,6 +266,8 @@ class ActionCore(_RPYC_BASE):
         loop: bool = True,
         update: bool = True,
     ):
+        if not self._is_ballista_slot_active():
+            return
         resolved_path = None
 
         if media_path is not None:
@@ -279,13 +291,14 @@ class ActionCore(_RPYC_BASE):
             elif hasattr(image, "save"):
                 resolved_path = self._save_pil_image_to_cache(image)
 
-        if self._ballista_runner and self._ballista_slot is not None:
+        if self._is_ballista_slot_active():
             self._ballista_runner.emit_set_media(
                 self._ballista_slot,
                 resolved_path or "",
                 size=size,
                 valign=valign,
                 halign=halign,
+                action=self,
             )
 
     def set_label(
@@ -314,7 +327,7 @@ class ActionCore(_RPYC_BASE):
             "font-weight": font_weight,
             "font-style": font_style,
         }
-        if self._ballista_runner and self._ballista_slot is not None:
+        if self._is_ballista_slot_active():
             self._ballista_runner.emit_set_label(
                 self._ballista_slot,
                 text_str,
@@ -326,6 +339,7 @@ class ActionCore(_RPYC_BASE):
                 outline_color=outline_color,
                 state=state,
                 all_states=all_states,
+                action=self,
             )
 
     def set_top_label(
@@ -384,8 +398,8 @@ class ActionCore(_RPYC_BASE):
 
     def set_state(self, state_index: int):
         self.state = state_index
-        if self._ballista_runner and self._ballista_slot is not None:
-            self._ballista_runner.emit_set_state(self._ballista_slot, state_index)
+        if self._is_ballista_slot_active():
+            self._ballista_runner.emit_set_state(self._ballista_slot, state_index, action=self)
 
     def get_config_rows(self) -> list:
         return []

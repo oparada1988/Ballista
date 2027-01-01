@@ -216,17 +216,20 @@ impl Sidebar {
                 let mut actions_tuples: Vec<(&str, &str, &str, Option<TargetCaps>)> = plugin
                     .actions
                     .iter()
+                    .filter(|a| a.show_in_sidebar)
                     .map(|a| (a.id.as_str(), a.name.as_str(), a.icon_name_or_file.as_str(), a.caps))
                     .collect();
                 actions_tuples.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
 
-                self.append_collapsible_category(
-                    &plugin.name,
-                    plugin_id,
-                    &actions_tuples,
-                    &saved_state,
-                    on_action_selected.clone(),
-                );
+                if !actions_tuples.is_empty() {
+                    self.append_collapsible_category(
+                        &plugin.name,
+                        plugin_id,
+                        &actions_tuples,
+                        &saved_state,
+                        on_action_selected.clone(),
+                    );
+                }
             }
         }
 

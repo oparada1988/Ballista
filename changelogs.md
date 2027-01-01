@@ -1,5 +1,15 @@
 # Changelogs
 
+## 0.6.1
+- **Host-Side Plugin Folder Creation API (`open_folder`, `close_folder`, `create_folder`)**:
+  - Added **Dynamic Live Folders** (`open_folder` / `close_folder`) so native plugins can open ephemeral, in-memory multi-page folders (such as a Home Assistant Room key opening live lights, switches, and rotary dials) with zero `profiles.json` writes, automatic `items` auto-pagination across any Stream Deck grid, live in-place refresh by `folder_id`, `slide_to_exit` support, and read-only Canvas guards.
+  - Added **Persistent Starter Folders** (`create_folder`) so plugins can atomically convert their own key into a real, user-editable `ballista.folder` with zero Ballista restarts.
+  - Enforced strict host security guardrails: host-authenticated sender identity, slot ownership checks, same-plugin action containment (blocking `ballista.*`, `system`, and cross-plugin injection), Key `0` `Back` button reservation, 10-page cap, and 5-level nesting cap.
+- **Hidden Folder Sub-Actions (`show_in_sidebar`)**:
+  - Added optional `show_in_sidebar` metadata to `manifest.json` and `plugin_initialized` (`BridgeActionMeta`) so plugins can register internal folder-only sub-actions with full `show_labels` / `editable_labels` / multi-state policies without cluttering the right-hand Actions sidebar.
+- **Python Bridge Cross-Page Slot-Ownership Hardening (Fixes #7)**:
+  - Added 3-layer defense-in-depth across the StreamController Python bridge (`runner.py`, `ActionCore`, `DeckController`, `Page`), the Rust Python stdout reader (`authorize_python_slot_event`), and GTK main-thread slot application (`window.rs`) so lingering or in-flight Python plugin callbacks (such as DiscordSC mute/deafen events) can never overwrite or persist icons/labels onto another plugin's keys after switching pages or opening folders.
+
 ## 0.6.0
 - **Multi-Desktop Smart Profiles (Automatic App-Aware Profile Switching)**:
   - Automatically switches Stream Deck profiles when your focused window changes across **GNOME Wayland** (with companion extension support), **KDE Plasma 6 Wayland** (live KWin scripting bridge via `Script.run` with KDE open-window listing), **Hyprland**, **Sway**, **i3**, and **X11**.

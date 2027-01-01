@@ -975,8 +975,28 @@ class BridgeRunner:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def emit_set_media(self, slot: str, media_path: str, size=None, valign=None, halign=None):
+    def _slot_owner_plugin_id(self, slot: str, action=None):
+        """Return the active plugin_id owning `slot`, or None if `slot` is gone or `action` is stale."""
+        if not slot:
+            return None
+        current = self.actions.get(slot)
+        if current is None or getattr(current, "_ballista_removed", False):
+            return None
+        if action is not None:
+            if getattr(action, "_ballista_removed", False) or current is not action:
+                return None
+        pid = getattr(current, "_ballista_plugin_id", None)
+        if not pid:
+            pid = getattr(getattr(current, "plugin_base", None), "plugin_id", None)
+        return str(pid or "")
+
+    def emit_set_media(self, slot: str, media_path: str, size=None, valign=None, halign=None, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
         data = {"slot": slot, "media_path": media_path}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
         if size is not None:
             data["size"] = float(size)
         if valign is not None:
@@ -985,14 +1005,29 @@ class BridgeRunner:
             data["halign"] = float(halign)
         self.emit("set_media", data)
 
-    def emit_set_frame(self, slot: str, raw_bytes: bytes, fmt: str = "png", width=None, height=None, x=None, y=None):
+    def emit_set_frame(
+        self,
+        slot: str,
+        raw_bytes: bytes,
+        fmt: str = "png",
+        width=None,
+        height=None,
+        x=None,
+        y=None,
+        action=None,
+    ):
         if not raw_bytes:
+            return
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
             return
         data = {
             "slot": slot,
             "data": base64.b64encode(raw_bytes).decode("ascii"),
             "format": fmt,
         }
+        if owner_pid:
+            data["plugin_id"] = owner_pid
         if width is not None:
             data["width"] = int(width)
         if height is not None:
@@ -1021,8 +1056,14 @@ class BridgeRunner:
         outline_color=None,
         state=None,
         all_states: bool = False,
+        action=None,
     ):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
         data = {"slot": slot, "text": text, "position": position or "bottom"}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
         if color is not None:
             data["color"] = color
         if font_family is not None:
@@ -1045,14 +1086,50 @@ class BridgeRunner:
             data["all_states"] = True
         self.emit("set_label", data)
 
-    def emit_set_state(self, slot: str, state_index: int):
-        self.emit("set_state", {"slot": slot, "state": int(state_index)})
+    def emit_set_state(self, slot: str, state_index: int, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
+        data = {"slot": slot, "state": int(state_index)}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
+        self.emit("set_state", data)
 
-    def emit_set_settings(self, slot: str, settings: dict):
-        self.emit("set_settings", {"slot": slot, "settings": settings or {}})
+    def emit_set_settings(self, slot: str, settings: dict, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
+        data = {"slot": slot, "settings": settings or {}}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
+        self.emit("set_settings", data)
 
-    def emit_set_background_color(self, slot: str, color):
-        self.emit("set_background_color", {"slot": slot, "color": color})
+    def emit_set_background_color(self, slot: str, color, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
+        data = {"slot": slot, "color": color}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
+        self.emit("set_background_color", data)
+
+    def emit_show_error(self, slot: str, duration: int = -1, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
+        data = {"slot": slot, "duration": duration}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
+        self.emit("show_error", data)
+
+    def emit_hide_error(self, slot: str, action=None):
+        owner_pid = self._slot_owner_plugin_id(slot, action=action)
+        if owner_pid is None:
+            return
+        data = {"slot": slot}
+        if owner_pid:
+            data["plugin_id"] = owner_pid
+        self.emit("hide_error", data)
 
     def emit_action_config_rows(self, slot: str, force: bool = False):
         with self._pending_lock:
@@ -1091,7 +1168,13 @@ class BridgeRunner:
             if not force and self._last_action_rows_hash.get(slot) == sig:
                 return False
             self._last_action_rows_hash[slot] = sig
-            self.emit("action_config_rows", {"slot": slot, "rows": rows_data})
+            payload = {"slot": slot, "rows": rows_data}
+            owner_pid = self._slot_owner_plugin_id(slot)
+            if owner_pid is None:
+                return False
+            if owner_pid:
+                payload["plugin_id"] = owner_pid
+            self.emit("action_config_rows", payload)
             return False
 
         GLib.idle_add(_do_emit)
@@ -1452,6 +1535,8 @@ class BridgeRunner:
 
         action._ballista_runner = self
         action._ballista_slot = slot
+        action._ballista_plugin_id = plugin_id
+        action._ballista_removed = False
         action._ballista_settings = dict(settings) if isinstance(settings, dict) else {}
 
         self.actions[slot] = action
@@ -1548,6 +1633,10 @@ class BridgeRunner:
         self.action_bound_ids.pop(slot, None)
         self._last_action_rows_hash.pop(slot, None)
         if old_act is not None:
+            old_act._ballista_removed = True
+            ci = self.deck_controller._inputs.pop(slot, None)
+            if ci is not None:
+                ci._ballista_removed = True
             try:
                 old_act.on_removed_from_cache()
             except Exception:

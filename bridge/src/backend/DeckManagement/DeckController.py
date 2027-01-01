@@ -25,7 +25,7 @@ class _LabelManager:
 
     def _emit_label(self, label, position: str):
         ci = self.controller_input
-        if ci is None:
+        if ci is None or getattr(ci, "_ballista_removed", False):
             return
         runner = getattr(getattr(ci, "deck_controller", None), "runner", None)
         slot = getattr(ci, "_ballista_slot", None)
@@ -134,6 +134,7 @@ class ControllerInput:
         self.deck_controller = deck_controller
         self.identifier = identifier
         self._ballista_slot = slot
+        self._ballista_removed = False
         self.state = 0
         self.states = {0: ControllerInputState(self, 0)}
 
@@ -146,6 +147,8 @@ class ControllerInput:
             self.states[state] = ControllerInputState(self, state)
 
     def update(self):
+        if getattr(self, "_ballista_removed", False):
+            return
         dc = self.deck_controller
         if dc is None or dc.runner is None:
             return

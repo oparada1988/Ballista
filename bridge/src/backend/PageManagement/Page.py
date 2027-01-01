@@ -31,8 +31,14 @@ class Page:
     def set_action_settings(self, action_object=None, settings: dict = None):
         if action_object is not None:
             action_object._ballista_settings = settings if settings is not None else {}
+            if hasattr(action_object, "_is_ballista_slot_active") and not action_object._is_ballista_slot_active():
+                return
             if hasattr(action_object, "_ballista_runner") and action_object._ballista_runner and action_object._ballista_slot is not None:
-                action_object._ballista_runner.emit_set_settings(action_object._ballista_slot, action_object._ballista_settings)
+                action_object._ballista_runner.emit_set_settings(
+                    action_object._ballista_slot,
+                    action_object._ballista_settings,
+                    action=action_object,
+                )
 
     def get_all_actions(self) -> list:
         if self.deck_controller and self.deck_controller.runner:

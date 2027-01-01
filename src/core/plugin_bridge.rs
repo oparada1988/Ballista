@@ -136,6 +136,11 @@ pub struct BridgeActionMeta {
     /// - `show_labels: true, editable_labels: false` -> plugin-driven read-only labels via `set_label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable_labels: Option<bool>,
+    /// Whether this action is listed in Ballista's right-hand Actions sidebar (default `true`).
+    /// Set `false` for internal folder-only sub-actions created via `open_folder` / `create_folder`
+    /// so Ballista still enforces their label/surface metadata without cluttering the sidebar.
+    #[serde(default = "default_true")]
+    pub show_in_sidebar: bool,
 }
 
 impl BridgeActionMeta {
@@ -269,6 +274,40 @@ pub struct BridgeCommand {
 }
 
 #[allow(dead_code)] // JSON wire protocol fields retained for serde compatibility
+/// Action specification for one key, dial, or touch-strip slot inside a plugin-created folder.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+pub struct BridgeFolderSlotSpec {
+    pub action_id: String,
+    #[serde(default)]
+    pub action_name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub show_title: Option<bool>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub icon_scale: Option<u32>,
+    #[serde(default)]
+    pub bg_color: Option<String>,
+    #[serde(default)]
+    pub settings: HashMap<String, serde_json::Value>,
+}
+
+/// Page layout specification inside a plugin-created folder (`open_folder` / `create_folder`).
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+pub struct BridgeFolderPageSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub keys: HashMap<String, BridgeFolderSlotSpec>,
+    #[serde(default)]
+    pub dials: HashMap<String, BridgeFolderSlotSpec>,
+    #[serde(default)]
+    pub touchscreen: Option<BridgeFolderSlotSpec>,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "event")]
 pub enum BridgeEvent {
@@ -297,6 +336,8 @@ pub enum BridgeEvent {
     #[serde(rename = "set_media")]
     SetMedia {
         slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
         media_path: String,
         #[serde(default)]
         size: Option<f64>,
@@ -315,6 +356,8 @@ pub enum BridgeEvent {
     #[serde(rename = "set_frame")]
     SetFrame {
         slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
         data: String,
         #[serde(default)]
         format: Option<String>,
@@ -335,6 +378,7 @@ pub enum BridgeEvent {
     #[serde(skip)]
     DecodedFrame {
         slot: String,
+        plugin_id: Option<String>,
         width: u32,
         height: u32,
         /// `None` = full slot/strip frame (scaled if needed for SD+ XL);
@@ -346,6 +390,8 @@ pub enum BridgeEvent {
     #[serde(rename = "set_label")]
     SetLabel {
         slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
         text: String,
         position: Option<String>,
         #[serde(default)]
@@ -363,13 +409,33 @@ pub enum BridgeEvent {
         all_states: bool,
     },
     #[serde(rename = "set_state")]
-    SetState { slot: String, state: usize },
+    SetState {
+        slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
+        state: usize,
+    },
     #[serde(rename = "set_settings")]
-    SetSettings { slot: String, settings: HashMap<String, serde_json::Value> },
+    SetSettings {
+        slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
+        settings: HashMap<String, serde_json::Value>,
+    },
     #[serde(rename = "set_background_color")]
-    SetBackgroundColor { slot: String, color: serde_json::Value },
+    SetBackgroundColor {
+        slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
+        color: serde_json::Value,
+    },
     #[serde(rename = "action_config_rows")]
-    ActionConfigRows { slot: String, rows: Vec<BridgeConfigRow> },
+    ActionConfigRows {
+        slot: String,
+        #[serde(default)]
+        plugin_id: Option<String>,
+        rows: Vec<BridgeConfigRow>,
+    },
     #[serde(rename = "plugin_settings_rows")]
     PluginSettingsRows { plugin_id: String, rows: Vec<BridgeConfigRow> },
     #[serde(rename = "show_error")]
@@ -416,6 +482,76 @@ pub enum BridgeEvent {
         plugin_id: String,
         #[serde(default)]
         pack_id: String,
+    },
+    /// Open (or live-refresh in place) a transient, plugin-managed dynamic folder on the deck
+    /// owning `slot` (e.g., a Home Assistant Room button opening live lights & dials with zero
+    /// `profiles.json` writes).
+    #[serde(rename = "open_folder")]
+    OpenFolder {
+        /// Authenticated calling plugin ID stamped by Ballista's bridge reader (never trusted from JSON).
+        #[serde(skip)]
+        sender_plugin_id: String,
+        /// Scoped or base slot of the calling plugin action.
+        slot: String,
+        /// Optional stable folder ID; re-emitting with the same ID while open refreshes in place.
+        #[serde(default)]
+        folder_id: Option<String>,
+        /// Folder title shown in the breadcrumb bar.
+        #[serde(default)]
+        folder_name: String,
+        /// On touchscreen decks (Stream Deck + / + XL), hide Key 0 Back and exit via Touch Strip swipe.
+        #[serde(default)]
+        slide_to_exit: bool,
+        /// Explicit per-page layouts (up to 10 pages).
+        #[serde(default)]
+        pages: Vec<BridgeFolderPageSpec>,
+        /// Optional flat list of key actions auto-flowed & auto-paginated across the target deck grid
+        /// when `pages` is empty.
+        #[serde(default)]
+        items: Vec<BridgeFolderSlotSpec>,
+        /// Optional dials applied to Page 1 when using flat `items` auto-pagination.
+        #[serde(default)]
+        dials: HashMap<String, BridgeFolderSlotSpec>,
+        /// Optional panoramic touchscreen action applied to Page 1 when using flat `items`.
+        #[serde(default)]
+        touchscreen: Option<BridgeFolderSlotSpec>,
+    },
+    /// Close the currently open transient folder if owned by the calling plugin.
+    #[serde(rename = "close_folder")]
+    CloseFolder {
+        #[serde(skip)]
+        sender_plugin_id: String,
+        slot: String,
+        #[serde(default)]
+        folder_id: Option<String>,
+    },
+    /// Convert the calling plugin's own `slot` into a persistent, user-editable `ballista.folder`
+    /// populated strictly with actions belonging to the calling plugin, saved with zero restart.
+    #[serde(rename = "create_folder")]
+    CreateFolder {
+        #[serde(skip)]
+        sender_plugin_id: String,
+        slot: String,
+        #[serde(default)]
+        folder_name: String,
+        #[serde(default)]
+        folder_color: Option<String>,
+        #[serde(default)]
+        icon_path: Option<String>,
+        #[serde(default)]
+        icon_scale: Option<u32>,
+        #[serde(default)]
+        slide_to_exit: bool,
+        #[serde(default = "default_true")]
+        open_immediately: bool,
+        #[serde(default)]
+        pages: Vec<BridgeFolderPageSpec>,
+        #[serde(default)]
+        items: Vec<BridgeFolderSlotSpec>,
+        #[serde(default)]
+        dials: HashMap<String, BridgeFolderSlotSpec>,
+        #[serde(default)]
+        touchscreen: Option<BridgeFolderSlotSpec>,
     },
     #[serde(rename = "cmd_result")]
     CmdResult { status: String },
@@ -482,8 +618,150 @@ fn bridge_event_slot(event: &BridgeEvent) -> Option<&str> {
         | BridgeEvent::ActionConfigRows { slot, .. }
         | BridgeEvent::ShowError { slot, .. }
         | BridgeEvent::HideError { slot, .. }
-        | BridgeEvent::SelectSlot { slot } => Some(slot.as_str()),
+        | BridgeEvent::SelectSlot { slot }
+        | BridgeEvent::CreateFolder { slot, .. } => Some(slot.as_str()),
         _ => None,
+    }
+}
+
+fn stamp_slot_event_plugin_id(event: &mut BridgeEvent, pid: &str) {
+    match event {
+        BridgeEvent::SetMedia { plugin_id, .. }
+        | BridgeEvent::SetFrame { plugin_id, .. }
+        | BridgeEvent::DecodedFrame { plugin_id, .. }
+        | BridgeEvent::SetLabel { plugin_id, .. }
+        | BridgeEvent::SetState { plugin_id, .. }
+        | BridgeEvent::SetSettings { plugin_id, .. }
+        | BridgeEvent::SetBackgroundColor { plugin_id, .. }
+        | BridgeEvent::ActionConfigRows { plugin_id, .. } => {
+            *plugin_id = Some(pid.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn slot_event_plugin_id(event: &BridgeEvent) -> Option<&str> {
+    match event {
+        BridgeEvent::SetMedia { plugin_id, .. }
+        | BridgeEvent::SetFrame { plugin_id, .. }
+        | BridgeEvent::DecodedFrame { plugin_id, .. }
+        | BridgeEvent::SetLabel { plugin_id, .. }
+        | BridgeEvent::SetState { plugin_id, .. }
+        | BridgeEvent::SetSettings { plugin_id, .. }
+        | BridgeEvent::SetBackgroundColor { plugin_id, .. }
+        | BridgeEvent::ActionConfigRows { plugin_id, .. } => {
+            plugin_id.as_deref().filter(|s| !s.is_empty())
+        }
+        _ => None,
+    }
+}
+
+/// Validates and stamps an incoming slot-scoped event from the shared StreamController Python bridge.
+/// - Drops stale events targeting slots that are no longer owned (e.g., cleared on page/folder switch).
+/// - Drops events targeting slots currently owned by a Native Rust plugin.
+/// - When the event carries a `plugin_id` (stamped by `runner.py`), requires exact ownership parity so
+///   a removed/lingering Python action can never overwrite another plugin's key.
+/// - Stamps the verified owner `plugin_id` onto the event for last-line verification on the GTK thread.
+fn authorize_python_slot_event<F>(
+    event: &mut BridgeEvent,
+    owners: &Mutex<HashMap<String, String>>,
+    is_native_plugin: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let Some(slot) = bridge_event_slot(event).map(str::to_string) else {
+        return true;
+    };
+    let Some(current_owner) = resolve_slot_owner(owners, &slot) else {
+        return false;
+    };
+    if is_native_plugin(&current_owner) {
+        return false;
+    }
+    if let Some(claimed_pid) = slot_event_plugin_id(event) {
+        if !is_slot_owned_by(owners, &slot, claimed_pid) {
+            return false;
+        }
+    } else {
+        stamp_slot_event_plugin_id(event, &current_owner);
+    }
+    true
+}
+
+fn stamp_folder_event_sender(event: &mut BridgeEvent, plugin_id: &str) {
+    match event {
+        BridgeEvent::OpenFolder { sender_plugin_id, .. }
+        | BridgeEvent::CloseFolder { sender_plugin_id, .. }
+        | BridgeEvent::CreateFolder { sender_plugin_id, .. } => {
+            *sender_plugin_id = plugin_id.to_string();
+        }
+        _ => {}
+    }
+}
+
+fn resolve_slot_owner(owners: &Mutex<HashMap<String, String>>, slot: &str) -> Option<String> {
+    let map = owners.lock().ok()?;
+    if let Some(owner) = map.get(slot) {
+        return Some(owner.clone());
+    }
+    if !slot.contains("::") {
+        let suffix = format!("::{slot}");
+        return map
+            .iter()
+            .find(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, owner)| owner.clone());
+    }
+    None
+}
+
+/// Authorizes incoming folder events from a native plugin process whose verified ID is `plugin_id`.
+/// - `CreateFolder` strictly requires `slot` to be owned by `plugin_id`.
+/// - `OpenFolder` / `CloseFolder` require `slot` to be owned by `plugin_id`, OR a non-empty
+///   `folder_id` (which `window.rs` then verifies matches an already-open transient folder owned
+///   by `plugin_id`, enabling live background refreshes & closes while inside the folder).
+fn authorize_native_folder_event(
+    event: &mut BridgeEvent,
+    owners: &Mutex<HashMap<String, String>>,
+    plugin_id: &str,
+) -> bool {
+    stamp_folder_event_sender(event, plugin_id);
+    match event {
+        BridgeEvent::OpenFolder { slot, folder_id, .. }
+        | BridgeEvent::CloseFolder { slot, folder_id, .. } => {
+            if is_slot_owned_by(owners, slot, plugin_id) {
+                return true;
+            }
+            folder_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty())
+        }
+        BridgeEvent::CreateFolder { slot, .. } => is_slot_owned_by(owners, slot, plugin_id),
+        _ => true,
+    }
+}
+
+/// Authorizes incoming folder events from the shared Python bridge by resolving the authenticated
+/// slot owner from `slot_owners`. Unowned slots are rejected.
+fn authorize_python_folder_event(
+    event: &mut BridgeEvent,
+    owners: &Mutex<HashMap<String, String>>,
+) -> bool {
+    let slot_opt = match event {
+        BridgeEvent::OpenFolder { slot, .. }
+        | BridgeEvent::CloseFolder { slot, .. }
+        | BridgeEvent::CreateFolder { slot, .. } => Some(slot.clone()),
+        _ => None,
+    };
+    let Some(slot) = slot_opt else {
+        return true;
+    };
+    if let Some(owner) = resolve_slot_owner(owners, &slot) {
+        stamp_folder_event_sender(event, &owner);
+        true
+    } else {
+        false
     }
 }
 
@@ -513,6 +791,7 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
     match event {
         BridgeEvent::SetFrame {
             slot,
+            plugin_id,
             data,
             format,
             width,
@@ -550,6 +829,7 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
             };
             Some(BridgeEvent::DecodedFrame {
                 slot,
+                plugin_id,
                 width: w,
                 height: h,
                 region,
@@ -735,6 +1015,8 @@ impl PluginBridge {
 
         let cb_lock = self.event_callback.clone();
         let pending_lock = self.pending_events.clone();
+        let owners_lock = self.slot_owners.clone();
+        let natives_lock = self.native_plugins.clone();
 
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -748,7 +1030,18 @@ impl PluginBridge {
                         if l_trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                        if let Ok(mut raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                            if !authorize_python_slot_event(&mut raw_event, &owners_lock, |pid| {
+                                natives_lock
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|n| n.contains_key(pid))
+                            }) {
+                                continue;
+                            }
+                            if !authorize_python_folder_event(&mut raw_event, &owners_lock) {
+                                continue;
+                            }
                             if let Some(event) = normalize_bridge_event(raw_event) {
                                 let cb_opt = cb_lock.lock().unwrap().clone();
                                 if let Some(cb) = cb_opt {
@@ -1051,13 +1344,17 @@ impl PluginBridge {
                         if l_trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                        if let Ok(mut raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
                             // Drop stale in-flight slot events emitted by a plugin right after
                             // clear_device_actions / page switch / destroy_action before decoding!
                             if let Some(slot) = bridge_event_slot(&raw_event) {
                                 if !is_slot_owned_by(&owners_lock, slot, &pid_log) {
                                     continue;
                                 }
+                                stamp_slot_event_plugin_id(&mut raw_event, &pid_log);
+                            }
+                            if !authorize_native_folder_event(&mut raw_event, &owners_lock, &pid_log) {
+                                continue;
                             }
                             if let Some(event) = normalize_bridge_event(raw_event) {
                                 let cb_opt = cb_lock.lock().unwrap().clone();
@@ -1632,6 +1929,7 @@ mod tests {
 
         let ev = BridgeEvent::SetFrame {
             slot: "dev::key_0".into(),
+            plugin_id: None,
             data: "/wCA/woUHv8=".into(),
             format: Some("rgba".into()),
             width: Some(2),
@@ -1641,7 +1939,7 @@ mod tests {
             transition: None,
         };
         match normalize_bridge_event(ev) {
-            Some(BridgeEvent::DecodedFrame { slot, width, height, region, rgba, transition }) => {
+            Some(BridgeEvent::DecodedFrame { slot, width, height, region, rgba, transition, .. }) => {
                 assert_eq!(slot, "dev::key_0");
                 assert_eq!((width, height, region), (2, 1, None));
                 assert_eq!(transition, None);
@@ -2008,6 +2306,7 @@ mod tests {
         assert_eq!(bridge_event_slot(&global_ev), None);
         let slot_ev = BridgeEvent::SetMedia {
             slot: "DECK_A::key_0".into(),
+            plugin_id: None,
             media_path: "/tmp/obs.png".into(),
             size: None,
             valign: None,
@@ -2016,5 +2315,146 @@ mod tests {
             transition: None,
         };
         assert_eq!(bridge_event_slot(&slot_ev), Some("DECK_A::key_0"));
+    }
+
+    #[test]
+    fn folder_bridge_events_deserialize_stamp_sender_and_enforce_slot_ownership() {
+        let owners = Mutex::new(HashMap::new());
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_A::key_3".into(), "com_dev_HomeAssistant".into());
+
+        // Attempt to spoof sender_plugin_id in JSON — must be ignored and overwritten by host
+        let open_json = r#"{
+            "event":"open_folder",
+            "sender_plugin_id":"com_spoofed_Evil",
+            "slot":"DECK_A::key_3",
+            "folder_id":"room:living_room",
+            "folder_name":"Living Room",
+            "slide_to_exit":true,
+            "items":[{"action_id":"com_dev_HomeAssistant::EntityToggle","action_name":"Lamp","settings":{"entity_id":"light.lamp"}}]
+        }"#;
+        let mut ev: BridgeEvent = serde_json::from_str(open_json).expect("deserialize open_folder");
+        assert!(authorize_native_folder_event(&mut ev, &owners, "com_dev_HomeAssistant"));
+        match &ev {
+            BridgeEvent::OpenFolder {
+                sender_plugin_id,
+                slot,
+                folder_id,
+                folder_name,
+                slide_to_exit,
+                items,
+                ..
+            } => {
+                assert_eq!(sender_plugin_id, "com_dev_HomeAssistant");
+                assert_eq!(slot, "DECK_A::key_3");
+                assert_eq!(folder_id.as_deref(), Some("room:living_room"));
+                assert_eq!(folder_name, "Living Room");
+                assert!(*slide_to_exit);
+                assert_eq!(items.len(), 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Unowned slot without folder_id is rejected for native open_folder
+        let unowned_open = r#"{"event":"open_folder","slot":"DECK_A::key_3","folder_name":"Hijack"}"#;
+        let mut ev_bad: BridgeEvent = serde_json::from_str(unowned_open).unwrap();
+        assert!(!authorize_native_folder_event(&mut ev_bad, &owners, "com_other_Plugin"));
+
+        // create_folder strictly requires slot ownership (even if caller sends a folder_name)
+        let create_json = r#"{"event":"create_folder","slot":"DECK_A::key_3","folder_name":"Monitors","open_immediately":true}"#;
+        let mut ev_create_bad: BridgeEvent = serde_json::from_str(create_json).unwrap();
+        assert!(!authorize_native_folder_event(&mut ev_create_bad, &owners, "com_other_Plugin"));
+        let mut ev_create_ok: BridgeEvent = serde_json::from_str(create_json).unwrap();
+        assert!(authorize_native_folder_event(&mut ev_create_ok, &owners, "com_dev_HomeAssistant"));
+
+        // Python bridge resolves sender from slot_owners and rejects unowned slots
+        let mut py_ok: BridgeEvent = serde_json::from_str(create_json).unwrap();
+        assert!(authorize_python_folder_event(&mut py_ok, &owners));
+        let py_unowned = r#"{"event":"create_folder","slot":"DECK_A::key_7","folder_name":"Nope"}"#;
+        let mut py_bad: BridgeEvent = serde_json::from_str(py_unowned).unwrap();
+        assert!(!authorize_python_folder_event(&mut py_bad, &owners));
+
+        // BridgeActionMeta.show_in_sidebar defaults to true and parses false cleanly
+        let meta_default: BridgeActionMeta =
+            serde_json::from_str(r#"{"action_id":"p::A","action_name":"A"}"#).unwrap();
+        assert!(meta_default.show_in_sidebar);
+        let meta_hidden: BridgeActionMeta = serde_json::from_str(
+            r#"{"action_id":"p::Sub","action_name":"Sub","show_in_sidebar":false}"#,
+        )
+        .unwrap();
+        assert!(!meta_hidden.show_in_sidebar);
+    }
+
+    #[test]
+    fn python_bridge_slot_ownership_blocks_stale_cross_page_and_native_bleed() {
+        let owners = Mutex::new(HashMap::new());
+        let is_native = |pid: &str| pid == "com_mattdubs9699_MonitorInputs";
+
+        // 1. Key 5 owned by Python DiscordSC: matching event passes and keeps plugin_id
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_XL::key_5".into(), "com_core447_DiscordSC".into());
+        let mut ev_ok: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_media","slot":"DECK_XL::key_5","plugin_id":"com_core447_DiscordSC","media_path":"/tmp/mute.png"}"#,
+        )
+        .unwrap();
+        assert!(authorize_python_slot_event(&mut ev_ok, &owners, is_native));
+        assert_eq!(slot_event_plugin_id(&ev_ok), Some("com_core447_DiscordSC"));
+
+        // 2. Untagged legacy Python event on an owned Python slot passes and gets stamped with current owner
+        let mut ev_legacy: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_label","slot":"DECK_XL::key_5","text":"Muted"}"#,
+        )
+        .unwrap();
+        assert!(authorize_python_slot_event(&mut ev_legacy, &owners, is_native));
+        assert_eq!(slot_event_plugin_id(&ev_legacy), Some("com_core447_DiscordSC"));
+
+        // 3. Page switch clears slot_owners: in-flight DiscordSC event is DROPPED
+        owners.lock().unwrap().clear();
+        let mut ev_cleared: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_media","slot":"DECK_XL::key_5","plugin_id":"com_core447_DiscordSC","media_path":"/tmp/mute.png"}"#,
+        )
+        .unwrap();
+        assert!(!authorize_python_slot_event(&mut ev_cleared, &owners, is_native));
+
+        // 4. Folder opens and assigns Key 5 to Native Rust MonitorInputs:
+        //    BOTH tagged and untagged Python events for Key 5 are DROPPED!
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_XL::key_5".into(), "com_mattdubs9699_MonitorInputs".into());
+        let mut ev_vs_native_tagged: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_media","slot":"DECK_XL::key_5","plugin_id":"com_core447_DiscordSC","media_path":"/tmp/mute.png"}"#,
+        )
+        .unwrap();
+        assert!(!authorize_python_slot_event(&mut ev_vs_native_tagged, &owners, is_native));
+
+        let mut ev_vs_native_untagged: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_label","slot":"DECK_XL::key_5","text":"Muted"}"#,
+        )
+        .unwrap();
+        assert!(!authorize_python_slot_event(&mut ev_vs_native_untagged, &owners, is_native));
+
+        // 5. Folder opens and assigns Key 5 to a DIFFERENT Python plugin:
+        //    lingering DiscordSC event carrying old plugin_id is DROPPED!
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_XL::key_5".into(), "com_other_PythonPlugin".into());
+        let mut ev_vs_other_py: BridgeEvent = serde_json::from_str(
+            r#"{"event":"set_label","slot":"DECK_XL::key_5","plugin_id":"com_core447_DiscordSC","text":"Muted"}"#,
+        )
+        .unwrap();
+        assert!(!authorize_python_slot_event(&mut ev_vs_other_py, &owners, is_native));
+
+        // 6. Global bridge events (no slot) always pass through
+        let mut ev_global = BridgeEvent::PluginSettingsRows {
+            plugin_id: "com_core447_DiscordSC".into(),
+            rows: vec![],
+        };
+        assert!(authorize_python_slot_event(&mut ev_global, &owners, is_native));
     }
 }
