@@ -7100,6 +7100,70 @@ impl MainWindow {
                             .collect();
                         sync_device_runtime(&skey, &p, p_names, b, &pm_guard, &nh_r);
                     }
+                    // Re-seed hardware live-frame caches from `LAST_SLOT_RGBA` after
+                    // `reset_transport()` cleared `live_backdrops` so wake/unlock fade-ins
+                    // never revert stitched dials or live keys to stale static `icon_path` files.
+                    if let Some(page) = p.current_page() {
+                        let hw_seed = hw_r.borrow();
+                        let seed_slot =
+                            |base_slot: &str, act: &KeyAction, surface: crate::native_sdk::SlotSurface| {
+                                if act.plugin_id.is_empty() || act.plugin_id == "system" {
+                                    return;
+                                }
+                                if surface != crate::native_sdk::SlotSurface::Touchscreen
+                                    && act.active_appearance().custom_icon_override
+                                {
+                                    return;
+                                }
+                                let canonical = scoped_bridge_slot(&skey, base_slot);
+                                let cached_opt = LAST_SLOT_RGBA
+                                    .with(|m| m.borrow().get(&canonical).cloned());
+                                if let Some((rgba, w, h)) = cached_opt {
+                                    let allow = nh_r.is_title_editable(
+                                        &act.plugin_id,
+                                        &act.action_id,
+                                        surface,
+                                    );
+                                    let overlay_app =
+                                        act.active_appearance().for_live_frame_overlay(allow);
+                                    hw_seed.cache_live_frame_for_sync(
+                                        &d.dev_path,
+                                        d.kind,
+                                        base_slot,
+                                        &rgba,
+                                        w,
+                                        h,
+                                        None,
+                                        Some(&act.uuid),
+                                        Some(&overlay_app),
+                                    );
+                                }
+                            };
+                        for (&k, act) in &page.keys {
+                            seed_slot(
+                                &format!("key_{k}"),
+                                act,
+                                crate::native_sdk::SlotSurface::Key,
+                            );
+                        }
+                        if page.has_touch_strip_action() {
+                            if let Some(ref act) = page.touchscreen_action {
+                                seed_slot(
+                                    "touchscreen",
+                                    act,
+                                    crate::native_sdk::SlotSurface::Touchscreen,
+                                );
+                            }
+                        } else {
+                            for (&di, act) in &page.dial_actions {
+                                seed_slot(
+                                    &format!("dial_{di}"),
+                                    act,
+                                    crate::native_sdk::SlotSurface::Dial,
+                                );
+                            }
+                        }
+                    }
                     targets.push((d.dev_path.clone(), skey, d.kind, p, b));
                     let s = sender_r.clone();
                     hw_r.borrow().start_listener(d.dev_path.clone(), d.kind, move |ev| {

@@ -1172,14 +1172,32 @@ impl HardwareManager {
 
     /// Cancels any queued/in-flight async page or slot sync for a specific device path
     /// (used before blocking fade-in / branding transitions so stale jobs never race).
+    /// Any pending live frames are first recorded in `live_backdrops` so the immediately
+    /// following full-page fade-in sync composites the freshest live artwork rather than
+    /// reverting to stale static `icon_path` files.
     fn cancel_pending_sync_for(&self, dev_path: &Path) {
         let q_opt = self.sync_workers.lock().unwrap().get(dev_path).cloned();
-        if let Some(q) = q_opt {
+        let drained_live: Vec<(String, PendingLiveFrame)> = if let Some(q) = q_opt {
             q.sync_gen.fetch_add(1, Ordering::SeqCst);
             let mut st = q.state.lock().unwrap();
             st.full_page = None;
             st.single_slots.clear();
-            st.live_frames.clear();
+            st.live_frames.drain().collect()
+        } else {
+            Vec::new()
+        };
+        for (slot, frame) in drained_live {
+            self.cache_live_frame_for_sync(
+                dev_path,
+                frame.kind,
+                &slot,
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                frame.region,
+                frame.action_uuid.as_deref(),
+                frame.appearance.as_ref(),
+            );
         }
     }
 
@@ -2813,11 +2831,91 @@ impl HardwareManager {
         }
     }
 
+    /// Composites a cached live `SetFrame` dial card (e.g., Music Assistant stitched strip,
+    /// Govee, OBS, WaveController) into `cr` at `slot_x` when present and matching the active
+    /// action UUID (without `custom_icon_override`). Returns `true` if painted.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_cached_live_dial_slot(
+        &self,
+        cr: &Context,
+        dev_path: Option<&Path>,
+        page: &crate::models::Page,
+        dial_idx: usize,
+        slot_x: f64,
+        slot_w: f64,
+        height: u32,
+        native_host: Option<&crate::native_sdk::NativePluginHost>,
+    ) -> bool {
+        let slot_w_u = (slot_w.round() as u32).max(1);
+        let cached_live_dial = dev_path.and_then(|dp| {
+            let act = page.dial_actions.get(&dial_idx)?;
+            if act.active_appearance().custom_icon_override {
+                return None;
+            }
+            self.live_backdrops
+                .lock()
+                .unwrap()
+                .get(dp)
+                .and_then(|c| c.touch_anim.dial_live_frames.get(&dial_idx).cloned())
+                .filter(|live| live.action_uuid.is_empty() || live.action_uuid == act.uuid)
+        });
+        let (Some(live), Some(action)) = (cached_live_dial, page.dial_actions.get(&dial_idx)) else {
+            return false;
+        };
+        let app = action.active_appearance();
+        if let Some(ref bg_hex) = app.bg_color {
+            if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
+                cr.set_source_rgb(bg_r, bg_g, bg_b);
+                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
+                let _ = cr.fill();
+            }
+        }
+        if live.rgba.len() == (slot_w_u as usize) * (height as usize) * 4 {
+            let mut bgra = vec![0u8; live.rgba.len()];
+            for (src, dst) in live.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+                let a = src[3] as u32;
+                dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+                dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+                dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+                dst[3] = src[3];
+            }
+            if let Ok(frame_surf) = ImageSurface::create_for_data(
+                bgra,
+                Format::ARgb32,
+                slot_w_u as i32,
+                height as i32,
+                (slot_w_u * 4) as i32,
+            ) {
+                let _ = cr.save();
+                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
+                cr.clip();
+                let _ = cr.set_source_surface(&frame_surf, slot_x, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
+            }
+        }
+        let allow_custom_title = native_host
+            .map(|h| {
+                h.is_title_editable(
+                    &action.plugin_id,
+                    &action.action_id,
+                    crate::native_sdk::SlotSurface::Dial,
+                )
+            })
+            .unwrap_or(true);
+        if allow_custom_title || app.has_plugin_labels() {
+            draw_dial_appearance_labels(cr, slot_x, slot_w, app, true);
+        }
+        true
+    }
+
     /// Renders a single dial segment (e.g. 200x100) for partial USB touchscreen updates
     /// (4x faster on Stream Deck +, 6x faster on Stream Deck + XL), preserving that dial's
-    /// pixel-aligned slice of any Touch Strip wallpaper or background color underneath.
+    /// pixel-aligned slice of any Touch Strip wallpaper or background color underneath as well
+    /// as any cached live `SetFrame` dial artwork.
     pub fn render_touchscreen_segment_jpeg(
         &self,
+        dev_path: Option<&Path>,
         device_key: &str,
         kind: DeviceKind,
         profile: &Profile,
@@ -2842,18 +2940,29 @@ impl HardwareManager {
         Self::paint_touchscreen_strip_background(&cr, kind, page, tw, th);
         let _ = cr.restore();
 
-        // Layer 2 (Top): Dial action content on top of the Touch Strip backdrop
+        // Layer 2 (Top): Cached live SetFrame dial card (if present), else static/native dial content
         let native_host = self.get_native_host();
-        Self::paint_touchscreen_dial_slot(
+        if !self.paint_cached_live_dial_slot(
             &cr,
-            device_key,
+            dev_path,
             page,
             dial_idx,
             0.0,
             slot_w as f64,
-            th as f64,
+            th,
             native_host.as_ref(),
-        );
+        ) {
+            Self::paint_touchscreen_dial_slot(
+                &cr,
+                device_key,
+                page,
+                dial_idx,
+                0.0,
+                slot_w as f64,
+                th as f64,
+                native_host.as_ref(),
+            );
+        }
         drop(cr);
 
         let stride = surface.stride() as usize;
@@ -2955,70 +3064,21 @@ impl HardwareManager {
             } else {
                 // Layer 2 (Top): Dial actions ALWAYS render on top of the wallpaper
                 let native_host = self.get_native_host();
-                let slot_w_u = (slot_w.round() as u32).max(1);
                 for i in 0..dial_count {
                     let slot_x = (i as f64) * slot_w;
                     // Preserve cached live SetFrame dial cards (e.g., Govee, Music Assistant, OBS,
                     // Ballista Core) across full-strip syncs so physical Stream Deck + hardware
-                    // never gets wiped blank.
-                    let cached_live_dial = dev_path.and_then(|dp| {
-                        let act = page.dial_actions.get(&i)?;
-                        if act.active_appearance().custom_icon_override {
-                            return None;
-                        }
-                        self.live_backdrops
-                            .lock()
-                            .unwrap()
-                            .get(dp)
-                            .and_then(|c| c.touch_anim.dial_live_frames.get(&i).cloned())
-                            .filter(|live| live.action_uuid.is_empty() || live.action_uuid == act.uuid)
-                    });
-                    if let (Some(live), Some(action)) = (cached_live_dial, page.dial_actions.get(&i)) {
-                        let app = action.active_appearance();
-                        if let Some(ref bg_hex) = app.bg_color {
-                            if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
-                                cr.set_source_rgb(bg_r, bg_g, bg_b);
-                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
-                                let _ = cr.fill();
-                            }
-                        }
-                        if live.rgba.len() == (slot_w_u as usize) * (height as usize) * 4 {
-                            let mut bgra = vec![0u8; live.rgba.len()];
-                            for (src, dst) in live.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
-                                let a = src[3] as u32;
-                                dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
-                                dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
-                                dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
-                                dst[3] = src[3];
-                            }
-                            if let Ok(frame_surf) = ImageSurface::create_for_data(
-                                bgra,
-                                Format::ARgb32,
-                                slot_w_u as i32,
-                                height as i32,
-                                (slot_w_u * 4) as i32,
-                            ) {
-                                let _ = cr.save();
-                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
-                                cr.clip();
-                                let _ = cr.set_source_surface(&frame_surf, slot_x, 0.0);
-                                let _ = cr.paint();
-                                let _ = cr.restore();
-                            }
-                        }
-                        let allow_custom_title = native_host
-                            .as_ref()
-                            .map(|h| {
-                                h.is_title_editable(
-                                    &action.plugin_id,
-                                    &action.action_id,
-                                    crate::native_sdk::SlotSurface::Dial,
-                                )
-                            })
-                            .unwrap_or(true);
-                        if allow_custom_title || app.has_plugin_labels() {
-                            draw_dial_appearance_labels(&cr, slot_x, slot_w, app, true);
-                        }
+                    // never gets wiped back to stale static icons.
+                    if self.paint_cached_live_dial_slot(
+                        &cr,
+                        dev_path,
+                        page,
+                        i,
+                        slot_x,
+                        slot_w,
+                        height,
+                        native_host.as_ref(),
+                    ) {
                         continue;
                     }
                     Self::paint_touchscreen_dial_slot(
@@ -3784,6 +3844,143 @@ impl HardwareManager {
         self.push_live_frame_with_region(dev_path, kind, slot, rgba, width, height, None, None, appearance);
     }
 
+    /// Caches a live `SetFrame` RGBA payload into `live_backdrops[dev_path]` without performing
+    /// any USB HID I/O. Called when live frames arrive while the deck is branding-locked,
+    /// suspended, or has a full-page sync queued, and when re-seeding caches after USB reset on
+    /// wake-from-suspend so the very first unlock fade-in frame renders live plugin artwork
+    /// instead of falling back to stale `profiles.json` `icon_path` files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_live_frame_for_sync(
+        &self,
+        dev_path: &Path,
+        kind: DeviceKind,
+        slot: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        region: Option<(u16, u16)>,
+        action_uuid: Option<&str>,
+        appearance: Option<&KeyAppearance>,
+    ) {
+        if !kind.is_visual() || width == 0 || height == 0 {
+            return;
+        }
+        if let Some(key_str) = slot.strip_prefix("key_") {
+            if let Ok(key) = key_str.parse::<usize>() {
+                if key >= kind.total_keys() || kind.key_image_size().is_none() {
+                    return;
+                }
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4));
+                if expected != Some(rgba.len()) {
+                    return;
+                }
+                let mut lock = self.live_backdrops.lock().unwrap();
+                let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                entry.last_key_frames.insert(
+                    key,
+                    (
+                        action_uuid.unwrap_or("").to_string(),
+                        width,
+                        height,
+                        Arc::new(rgba.to_vec()),
+                    ),
+                );
+            }
+        } else if let Some(dial_str) = slot.strip_prefix("dial_") {
+            if let Ok(dial_idx) = dial_str.parse::<usize>() {
+                let dial_count = kind.dial_count();
+                let Some((tw, th)) = kind.touchscreen_size() else {
+                    return;
+                };
+                if dial_count == 0 || dial_idx >= dial_count {
+                    return;
+                }
+                let slot_w = tw / (dial_count as u32);
+                let dial_label_overlay = appearance.and_then(|app| {
+                    self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app)
+                });
+                if let Some(resized_rgba) =
+                    Self::resize_rgba_if_needed(rgba, width, height, slot_w, th)
+                {
+                    let mut lock = self.live_backdrops.lock().unwrap();
+                    let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                    entry.touch_anim.dial_live_frames.insert(
+                        dial_idx,
+                        CachedLiveDialFrame {
+                            action_uuid: action_uuid.unwrap_or("").to_string(),
+                            rgba: Arc::new(resized_rgba.into_owned()),
+                            label_overlay: dial_label_overlay,
+                        },
+                    );
+                    entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+                }
+            }
+        } else if slot == "touchscreen" {
+            let Some((tw, th)) = kind.touchscreen_size() else {
+                return;
+            };
+            let (dst_x, dst_y, dst_w, dst_h, is_full_strip) = match region {
+                Some((rx, ry)) => {
+                    let rx32 = (rx as u32).min(tw.saturating_sub(1));
+                    let ry32 = (ry as u32).min(th.saturating_sub(1));
+                    let rw = width.min(tw - rx32);
+                    let rh = height.min(th - ry32);
+                    if rw == 0 || rh == 0 {
+                        return;
+                    }
+                    (
+                        rx32,
+                        ry32,
+                        rw,
+                        rh,
+                        rx32 == 0 && ry32 == 0 && rw == tw && rh == th,
+                    )
+                }
+                None => (0, 0, tw, th, true),
+            };
+            let mut lock = self.live_backdrops.lock().unwrap();
+            let entry = lock.entry(dev_path.to_path_buf()).or_default();
+            if is_full_strip {
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4));
+                if expected != Some(rgba.len()) {
+                    return;
+                }
+                let uuid_s = action_uuid.unwrap_or("").to_string();
+                entry.last_touch_strip_frame =
+                    Some((uuid_s, width, height, Arc::new(rgba.to_vec())));
+            } else {
+                if entry.last_touch_strip_frame.is_none() {
+                    let uuid_s = action_uuid.unwrap_or("").to_string();
+                    entry.last_touch_strip_frame = Some((
+                        uuid_s,
+                        tw,
+                        th,
+                        Arc::new(vec![0u8; (tw as usize) * (th as usize) * 4]),
+                    ));
+                }
+                if let Some((_, cw, ch, ref mut cached_rgba)) = entry.last_touch_strip_frame {
+                    if cw == tw && ch == th && width == dst_w && height == dst_h {
+                        let buf = Arc::make_mut(cached_rgba);
+                        for row in 0..dst_h {
+                            let src_off = (row * dst_w * 4) as usize;
+                            let dst_off = (((dst_y + row) * tw + dst_x) * 4) as usize;
+                            let len = (dst_w * 4) as usize;
+                            if src_off + len <= rgba.len() && dst_off + len <= buf.len() {
+                                buf[dst_off..dst_off + len]
+                                    .copy_from_slice(&rgba[src_off..src_off + len]);
+                            }
+                        }
+                    }
+                }
+            }
+            entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_live_frame_with_region(
         &self,
@@ -3797,15 +3994,40 @@ impl HardwareManager {
         action_uuid: Option<String>,
         appearance: Option<KeyAppearance>,
     ) {
-        if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
+        if !kind.is_visual() || width == 0 || height == 0 {
             return;
         }
-        if width == 0 || height == 0 {
+        if self.is_suspended() || self.is_branding_locked() {
+            // Do not write to USB while suspended/locked, but cache the live frame so the
+            // very first unlock / wake fade-in sync composites the latest plugin artwork.
+            self.cache_live_frame_for_sync(
+                dev_path,
+                kind,
+                slot,
+                &rgba,
+                width,
+                height,
+                region,
+                action_uuid.as_deref(),
+                appearance.as_ref(),
+            );
             return;
         }
         let q = self.get_or_spawn_sync_worker(dev_path);
         let mut st = q.state.lock().unwrap();
         if st.stopped || st.full_page.is_some() {
+            drop(st);
+            self.cache_live_frame_for_sync(
+                dev_path,
+                kind,
+                slot,
+                &rgba,
+                width,
+                height,
+                region,
+                action_uuid.as_deref(),
+                appearance.as_ref(),
+            );
             return;
         }
         st.live_frames.insert(
@@ -5280,6 +5502,17 @@ impl HardwareManager {
         appearance: Option<&KeyAppearance>,
     ) {
         if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
+            self.cache_live_frame_for_sync(
+                dev_path,
+                kind,
+                slot,
+                rgba,
+                width,
+                height,
+                region,
+                action_uuid,
+                appearance,
+            );
             return;
         }
         let Ok(dev_arc) = self.get_or_open_device(dev_path) else {
@@ -5926,7 +6159,7 @@ impl HardwareManager {
                     return;
                 }
                 if let Some((x_pos, y_pos, seg_w, seg_h, seg_jpeg)) =
-                    self.render_touchscreen_segment_jpeg(device_key, kind, profile, dial_idx)
+                    self.render_touchscreen_segment_jpeg(Some(dev_path), device_key, kind, profile, dial_idx)
                 {
                     if let Err(e) = Self::write_touchscreen_image_direct(
                         dev_arc.as_ref(),
@@ -7188,6 +7421,99 @@ mod tests {
         let p3 = decoded.get_pixel(700, 50).0;
         assert!(p0[0] < 15 && p0[1] < 15 && p0[2] < 15, "unassigned dial 0 should be dark, got {p0:?}");
         assert!(p3[1] > 200 && p3[2] > 190, "live SetFrame dial 3 must be preserved on hardware strip, got {p3:?}");
+    }
+
+    #[test]
+    fn push_live_frame_while_branding_locked_caches_stitched_dials_for_unlock_and_segment_sync() {
+        let hw = HardwareManager::new();
+        let dev_path = Path::new("/dev/mock-sd-plus-wake-stitch");
+        let mut profile = Profile::new_for_device("SD+", DeviceKind::StreamDeckPlus);
+
+        let mut d1 = crate::models::KeyAction::new(
+            "com_oparada_MusicAssistant",
+            "Music Assistant",
+            "com_oparada_MusicAssistant::NowPlayingAction",
+            "Now Playing",
+        );
+        d1.uuid = "mass-dial-1".to_string();
+        let mut d2 = crate::models::KeyAction::new(
+            "com_oparada_MusicAssistant",
+            "Music Assistant",
+            "com_oparada_MusicAssistant::NowPlayingAction",
+            "Now Playing",
+        );
+        d2.uuid = "mass-dial-2".to_string();
+        profile.pages[0].dial_actions.insert(1, d1);
+        profile.pages[0].dial_actions.insert(2, d2);
+
+        // Simulate waking from suspend onto the lock screen (`branding_locked = true`):
+        // Music Assistant reconnects and pushes 400x200 stitched halves for dial_1 (magenta)
+        // and dial_2 (lime) BEFORE the user unlocks the screen.
+        hw.set_branding_locked(true);
+        let mut left_rgba = vec![0u8; 400 * 200 * 4];
+        for px in left_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[235, 30, 210, 255]);
+        }
+        let mut right_rgba = vec![0u8; 400 * 200 * 4];
+        for px in right_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[40, 240, 60, 255]);
+        }
+        hw.push_live_frame_with_region(
+            dev_path,
+            DeviceKind::StreamDeckPlus,
+            "dial_1",
+            Arc::new(left_rgba),
+            400,
+            200,
+            None,
+            Some("mass-dial-1".to_string()),
+            None,
+        );
+        hw.push_live_frame_with_region(
+            dev_path,
+            DeviceKind::StreamDeckPlus,
+            "dial_2",
+            Arc::new(right_rgba),
+            400,
+            200,
+            None,
+            Some("mass-dial-2".to_string()),
+            None,
+        );
+
+        // Unlock: full-strip render MUST immediately composite both cached stitched halves
+        // rather than falling back to stale static icon_path files.
+        hw.set_branding_locked(false);
+        let full_jpeg = hw.render_touchscreen_jpeg_for_dev(
+            Some(dev_path),
+            "mock-sd-plus",
+            DeviceKind::StreamDeckPlus,
+            &profile,
+        );
+        let decoded = image::load_from_memory(&full_jpeg)
+            .expect("valid full strip jpeg")
+            .to_rgb8();
+        let p1 = decoded.get_pixel(300, 50).0;
+        let p2 = decoded.get_pixel(500, 50).0;
+        assert!(p1[0] > 190 && p1[2] > 170, "dial_1 must show cached magenta half, got {p1:?}");
+        assert!(p2[1] > 200 && p2[0] < 90, "dial_2 must show cached lime half, got {p2:?}");
+
+        // Single-slot segment redraw (e.g. from SetLabel) MUST also preserve cached dial_2!
+        let (_, _, seg_w, seg_h, seg_jpeg) = hw
+            .render_touchscreen_segment_jpeg(
+                Some(dev_path),
+                "mock-sd-plus",
+                DeviceKind::StreamDeckPlus,
+                &profile,
+                2,
+            )
+            .expect("segment jpeg");
+        assert_eq!((seg_w, seg_h), (200, 100));
+        let seg_rgb = image::load_from_memory(&seg_jpeg)
+            .expect("valid segment jpeg")
+            .to_rgb8();
+        let sp2 = seg_rgb.get_pixel(100, 50).0;
+        assert!(sp2[1] > 200 && sp2[0] < 90, "single-dial segment must preserve cached live frame, got {sp2:?}");
     }
 
     #[test]
